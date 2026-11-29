@@ -5566,25 +5566,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       source: isEdit ? (editingTransaction.source || 'Manual') : 'Manual'
     };
 
-    // Immediately close modal & reset so user doesn't wait for ANY loading screens
+    // Immediately close modal & reset form fields without clearing user's active filters
     setShowForm(null);
     resetForm();
     setIsSubmitting(false);
-
-    // If active filters would hide the newly added transaction, automatically reset them so the user sees it immediately
-    if (transactionTypeFilter !== 'all' && transactionTypeFilter !== effectiveFormType) {
-      setTransactionTypeFilter('all');
-    }
-    if (transactionCategoryFilter !== 'All' && transactionCategoryFilter !== (finalCategory || 'General')) {
-      setTransactionCategoryFilter('All');
-    }
-    if (transactionDurationFilter !== 'All') {
-      setTransactionDurationFilter('All');
-    }
-    if (transactionSearchQuery) {
-      setTransactionSearchQuery('');
-      setTransactionSearchQueryInput('');
-    }
 
     // Apply to books state INSTANTLY - zero lag for user
     if (isEdit) {
@@ -6843,10 +6828,6 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     setShowForm(null);
     setEditingTransaction(null);
     resetFormFields(false);
-    setTransactionTypeFilter('all');
-    setTransactionDurationFilter('All');
-    setTransactionCategoryFilter('All');
-    setTransactionSearchQuery('');
     setFormErrors({});
     setIsSubmitting(false);
   };
@@ -8410,14 +8391,14 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
             /* PAGE 2: INDIVIDUAL CASHBOOK VIEW */
             <motion.div
               key="cashbook"
-              initial={{ opacity: 0, x: 20 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: -20 }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
               className="w-full space-y-4 sm:space-y-6 pb-[180px] lg:pb-16"
             >
-              {/* TOP CONTROLS SECTION */}
+              {/* STICKY TOP CONTROLS SECTION */}
               <div className={cn(
-                "transition-colors duration-300 border-b",
+                "sticky top-0 z-30 transition-colors duration-300 border-b",
                 "-mt-2 pt-2 -mx-2 px-2 pb-3 mb-2",
                 "sm:-mt-4 sm:pt-4 sm:-mx-4 sm:px-4 sm:pb-4 sm:mb-4",
                 "lg:-mt-6 lg:pt-6 lg:-mx-6 lg:px-6 lg:pb-5 lg:mb-5",
