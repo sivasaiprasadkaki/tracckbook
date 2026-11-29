@@ -2959,15 +2959,30 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const activeElement = document.activeElement;
-      const isDescriptionField = activeElement === descriptionInputRef.current;
-      const isOtherTextInput = (activeElement?.tagName === 'INPUT' && activeElement !== amountInputRef.current) || activeElement?.tagName === 'TEXTAREA' || (activeElement as HTMLElement)?.isContentEditable;
-      
+      const tagName = activeElement?.tagName;
+      const isAmountField = activeElement === amountInputRef.current;
+      const isEditableField =
+        (tagName === 'INPUT' && !isAmountField) ||
+        tagName === 'TEXTAREA' ||
+        tagName === 'SELECT' ||
+        Boolean((activeElement as HTMLElement)?.isContentEditable);
+
+      // Never interrupt normal typing in Details, search, date, select, or other text inputs
+      if (isEditableField && e.key !== 'Escape') {
+        lastKey = '';
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
+
       const key = e.key.toUpperCase();
       const now = Date.now();
 
-      // If transaction form is currently open, allow CO and CI shortcuts to switch form type dynamically
+      // If transaction form is currently open (and user is not typing in a text input), allow CO and CI shortcuts to switch form type dynamically
       if (showForm && activeBookId) {
-        if (key === 'C' && (activeElement === amountInputRef.current || (isDescriptionField && (!description || description.trim() === '')) || !isOtherTextInput)) {
+        if (key === 'C') {
           lastKey = 'C';
           lastKeyTime = now;
           return;
@@ -2996,9 +3011,6 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           }
         }
       }
-
-      // Never interrupt normal typing in Description or search inputs
-      if ((isDescriptionField || isOtherTextInput) && e.key !== 'Escape') return;
 
       // Handle Escape key to close forms/modals
       if (e.key === 'Escape') {
@@ -4854,15 +4866,19 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     };
   }, [session, supabase]);
 
-  // Autofocus Amount (not Details) when form is shown (skipped during Spotlight Tour so mobile keyboard doesn't cover the form tour)
+  // Autofocus Amount only when the transaction modal transitions from closed to open
+  const prevShowFormRef = useRef<'in' | 'out' | null>(null);
   useEffect(() => {
+    const wasOpen = prevShowFormRef.current !== null;
+    prevShowFormRef.current = showForm;
     if (showForm) {
       setFormErrors({});
-      if (!isTourOpen) {
-        setTimeout(() => {
+      if (!wasOpen && !isTourOpen) {
+        const timer = setTimeout(() => {
           amountInputRef.current?.focus();
           amountInputRef.current?.select();
         }, 120);
+        return () => clearTimeout(timer);
       }
     }
   }, [showForm, isTourOpen]);
@@ -4933,21 +4949,6 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     return Array.from(uniques.values()).filter(b => b.name.toLowerCase().includes(searchQuery.toLowerCase()));
   }, [books, searchQuery]);
 
-  const totals = useMemo(() => {
-    if (!activeBook) return { in: 0, out: 0, net: 0 };
-    const cashIn = activeBook.transactions
-      .filter(t => t.type === 'in')
-      .reduce((sum, t) => sum + t.amount, 0);
-    const cashOut = activeBook.transactions
-      .filter(t => t.type === 'out')
-      .reduce((sum, t) => sum + t.amount, 0);
-    return {
-      in: cashIn,
-      out: cashOut,
-      net: cashIn - cashOut
-    };
-  }, [activeBook]);
-
   const filteredTransactions = useMemo(() => {
     if (!activeBook) return [];
     const filtered = activeBook.transactions.filter(t => {
@@ -5005,6 +5006,23 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       return sortDirection === 'asc' ? comparison : -comparison;
     });
   }, [activeBook, transactionSearchQuery, transactionTypeFilter, transactionCategoryFilter, transactionDurationFilter, customFilterDate, sortColumn, sortDirection]);
+
+  // Calculate Cash In, Cash Out, and Net Balance dynamically from the active filtered entries
+  const totals = useMemo(() => {
+    if (!activeBook) return { in: 0, out: 0, net: 0 };
+    let cashIn = 0;
+    let cashOut = 0;
+    for (const t of filteredTransactions) {
+      const val = Number(t.amount) || 0;
+      if (t.type === 'in') cashIn += val;
+      else if (t.type === 'out') cashOut += val;
+    }
+    return {
+      in: cashIn,
+      out: cashOut,
+      net: cashIn - cashOut
+    };
+  }, [activeBook, filteredTransactions]);
 
   // Reset visibleCount whenever the selected book or filters change to keep viewport neat and clean
   useEffect(() => {
@@ -12363,9 +12381,29 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                           type="datetime-local"
                           value={transactionDate}
                           onChange={(e) => setTransactionDate(e.target.value)}
-                          tabIndex={5}
+                          onClick={(e) => {
+                            try {
+                              const inputEl = e.currentTarget as HTMLInputElement & { showPicker?: () => void };
+                              if (typeof inputEl.showPicker === 'function') {
+                                inputEl.showPicker();
+                                e.preventDefault();
+                              }
+                            } catch {
+                              // In cross-origin iframes where showPicker() is blocked, stretched ::-webkit-calendar-picker-indicator opens the native picker
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              try {
+                                (e.currentTarget as HTMLInputElement & { showPicker?: () => void }).showPicker?.();
+                              } catch {
+                                // Ignore if unsupported or restricted in iframe
+                              }
+                            }
+                          }}
                           aria-label="Date & Time"
-                          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10 [&::-webkit-calendar-picker-indicator]:absolute [&::-webkit-calendar-picker-indicator]:inset-0 [&::-webkit-calendar-picker-indicator]:w-full [&::-webkit-calendar-picker-indicator]:h-full [&::-webkit-calendar-picker-indicator]:m-0 [&::-webkit-calendar-picker-indicator]:p-0 [&::-webkit-calendar-picker-indicator]:opacity-0 [&::-webkit-calendar-picker-indicator]:cursor-pointer"
                         />
                       </div>
                     </div>
@@ -12416,7 +12454,6 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                           }
                         }}
                         placeholder="0.00"
-                        tabIndex={1}
                         className={cn(
                           "w-full h-[52px] px-4 py-3 rounded-xl outline-none text-sm font-medium transition-all duration-200",
                           formErrors.amount
@@ -12458,37 +12495,9 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                         if (e.key === 'Enter') {
                           e.preventDefault();
                           handleAddTransaction(e);
-                          return;
-                        }
-                        const k = e.key.toUpperCase();
-                        if (!description || description.trim() === '') {
-                          if (k === 'C') {
-                            formKeySeq.current = { key: 'C', time: Date.now() };
-                          } else if (formKeySeq.current?.key === 'C' && (Date.now() - formKeySeq.current.time) < 1500) {
-                            if (k === 'O') {
-                              e.preventDefault();
-                              setShowForm('out');
-                              formKeySeq.current = null;
-                              vibrate(20);
-                              amountInputRef.current?.focus();
-                              return;
-                            } else if (k === 'I') {
-                              e.preventDefault();
-                              setShowForm('in');
-                              formKeySeq.current = null;
-                              vibrate(20);
-                              amountInputRef.current?.focus();
-                              return;
-                            } else {
-                              formKeySeq.current = null;
-                            }
-                          } else {
-                            formKeySeq.current = null;
-                          }
                         }
                       }}
                       placeholder="Enter transaction details"
-                      tabIndex={2}
                       className={cn(
                         "w-full h-[52px] px-4 py-3 rounded-xl outline-none text-sm font-medium transition-all duration-200",
                         formErrors.description
@@ -12514,7 +12523,6 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                           <select
                             value={category}
                             onChange={(e) => setCategory(e.target.value)}
-                            tabIndex={3}
                             className={cn(
                               "w-full h-[52px] px-4 py-3 rounded-xl border-none focus:ring-2 focus:ring-indigo-500 outline-none text-sm font-medium appearance-none transition-colors duration-300",
                               theme === 'dark' ? "bg-slate-800 text-white" : "bg-slate-50 text-black"
@@ -12546,7 +12554,6 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                           <select
                             value={mode}
                             onChange={(e) => setMode(e.target.value)}
-                            tabIndex={4}
                             className={cn(
                               "w-full h-[52px] px-4 py-3 rounded-xl border-none focus:ring-2 focus:ring-indigo-500 outline-none text-sm font-medium appearance-none transition-colors duration-300",
                               theme === 'dark' ? "bg-slate-800 text-white" : "bg-slate-50 text-black"
