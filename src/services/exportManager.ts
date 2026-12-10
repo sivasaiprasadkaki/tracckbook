@@ -1,8 +1,33 @@
-import { jsPDF } from 'jspdf';
-import { addPdfBrandingFooter } from '../utils/pdfBranding';
-import XLSX from 'xlsx-js-style';
 import { uploadToCloudinary, getUserCloudinaryFolder, getExportOptimizedCloudinaryUrl } from './cloudinary';
-import { processAndOcrImage } from './ocrService';
+
+// Lazy on-demand loaders so heavy PDF / Excel / OCR libraries are never parsed during initial mobile app load
+let cachedXlsx: any = null;
+async function loadXlsx() {
+  if (!cachedXlsx) {
+    const mod = await import('xlsx-js-style');
+    cachedXlsx = mod.default || mod;
+  }
+  return cachedXlsx;
+}
+
+let cachedPdfBundle: { jsPDF: any; addPdfBrandingFooter: any } | null = null;
+async function loadPdfBundle() {
+  if (!cachedPdfBundle) {
+    const [jspdfMod, brandingMod] = await Promise.all([
+      import('jspdf'),
+      import('../utils/pdfBranding'),
+    ]);
+    cachedPdfBundle = {
+      jsPDF: jspdfMod.jsPDF,
+      addPdfBrandingFooter: brandingMod.addPdfBrandingFooter,
+    };
+  }
+  return cachedPdfBundle;
+}
+
+async function loadOcrService() {
+  return import('./ocrService');
+}
 
 export interface ExportTask {
   id: string;
@@ -894,7 +919,8 @@ export class BackgroundExportManager {
         await this.db.saveTask(task);
         this.notifyListeners();
 
-        const ws = buildTransactionsWorksheet(transactions, transactionPageMap);
+        const XLSX = await loadXlsx();
+        const ws = await buildTransactionsWorksheet(transactions, transactionPageMap);
 
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, "Transactions");
@@ -1057,6 +1083,7 @@ export class BackgroundExportManager {
 
               try {
                 const startTimeOcr = Date.now();
+                const { processAndOcrImage } = await loadOcrService();
                 ocrResult = await processAndOcrImage(file, () => {});
                 const ocrDuration = Date.now() - startTimeOcr;
                 this.recordLatency(ocrDuration);
@@ -1303,6 +1330,7 @@ export class BackgroundExportManager {
 
   // Pure jsPDF assembler with complete statement table and attachments
   private async generatePdfBlob(task: ExportTask, transactions: any[], imageMap: { [url: string]: string }): Promise<Blob> {
+    const { jsPDF, addPdfBrandingFooter } = await loadPdfBundle();
     const isOriginalQuality = !task.isCompressed;
     const doc = new jsPDF({ compress: !isOriginalQuality, unit: 'mm', format: 'a4' });
     const pageWidth = doc.internal.pageSize.getWidth();
@@ -1452,7 +1480,7 @@ export class BackgroundExportManager {
     };
 
     const addOptimizedImageToDoc = (
-      pdfDoc: jsPDF,
+      pdfDoc: any,
       src: string,
       alias: string,
       x: number,
@@ -1644,7 +1672,8 @@ export class BackgroundExportManager {
       currentPage += pagesUsed;
     }
 
-    const ws = buildTransactionsWorksheet(transactions, transactionPageMap);
+    const XLSX = await loadXlsx();
+    const ws = await buildTransactionsWorksheet(transactions, transactionPageMap);
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Transactions");
@@ -1887,7 +1916,8 @@ function safeFormatDate(dateStr: string) {
  * and dynamic Excel SUBTOTAL(109, ...) formulas that automatically update
  * when filtered or sorted in Excel.
  */
-export function buildTransactionsWorksheet(transactions: any[], transactionPageMap?: Map<string, string>) {
+export async function buildTransactionsWorksheet(transactions: any[], transactionPageMap?: Map<string, string>) {
+  const XLSX = await loadXlsx();
   const data = (transactions || []).map(t => ({
     Date: safeFormatDate(t.date),
     Details: t.description || '',

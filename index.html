@@ -7,14 +7,22 @@
     <link rel="manifest" href="/manifest.json" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg?v=5" />
     <link rel="apple-touch-icon" href="/icon.svg?v=5" />
-    <title>TrackBook</title>
-    <meta name="description" content="A smart financial tracking application that uses AI to automatically categorize and record transactions from receipts." />
-    <meta property="og:title" content="TrackBook" />
-    <meta property="og:description" content="A smart financial tracking application that uses AI to automatically categorize and record transactions from receipts." />
+    <title>TrackBook — Your Personal and Professional Ledger</title>
+    <meta name="description" content="TrackBook — Your Personal and Professional Ledger for managing personal and business cashbooks, receipts, and reports." />
+    <meta property="og:title" content="TrackBook — Your Personal and Professional Ledger" />
+    <meta property="og:description" content="TrackBook — Your Personal and Professional Ledger for managing personal and business cashbooks, receipts, and reports." />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&family=Hanken+Grotesk:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700;800&family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&family=Montserrat:wght@400;600;700&family=Outfit:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Poppins:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0&icon_names=account_balance_wallet,auto_awesome,check_circle,mark_email_read,menu_book,receipt_long&display=swap"
+      media="print"
+      onload="this.media='all'"
+    />
     <style>
       body {
         background-color: #f8fafc;
@@ -23,21 +31,145 @@
         overflow-x: hidden;
         overflow-y: auto;
       }
+      html.dark body {
+        background-color: #000000;
+      }
+      #initial-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        text-align: center;
+        background-color: #f8fafc;
+        color: #0f172a;
+        font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+        user-select: none;
+      }
+      html.dark #initial-splash {
+        background-color: #000000;
+        color: #f1f5f9;
+      }
+      #initial-splash .tb-icon {
+        width: 64px;
+        height: 64px;
+        border-radius: 16px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        margin-bottom: 24px;
+        background: #4f46e5;
+        color: #ffffff;
+        box-shadow: 0 10px 25px -5px rgba(79, 70, 229, 0.25);
+      }
+      html.dark #initial-splash .tb-icon {
+        background: rgba(99, 102, 241, 0.15);
+        border: 1px solid rgba(129, 140, 248, 0.25);
+        color: #818cf8;
+        box-shadow: none;
+      }
+      #initial-splash .tb-title {
+        margin: 0;
+        font-family: 'Montserrat', 'Plus Jakarta Sans', -apple-system, sans-serif;
+        font-size: 28px;
+        font-weight: 700;
+        letter-spacing: 0.22em;
+        line-height: 1;
+      }
+      #initial-splash .tb-track {
+        color: #4f46e5;
+      }
+      html.dark #initial-splash .tb-track {
+        color: #818cf8;
+      }
+      #initial-splash .tb-divider {
+        width: 40px;
+        height: 2px;
+        border-radius: 9999px;
+        margin: 16px auto;
+        background: rgba(79, 70, 229, 0.4);
+      }
+      html.dark #initial-splash .tb-divider {
+        background: rgba(129, 140, 248, 0.5);
+      }
+      #initial-splash .tb-tagline {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 500;
+        letter-spacing: 0.015em;
+        color: #475569;
+        line-height: 1.5;
+      }
+      html.dark #initial-splash .tb-tagline {
+        color: #94a3b8;
+      }
+      #initial-splash .tb-bar {
+        margin-top: 32px;
+        width: 144px;
+        height: 2.5px;
+        border-radius: 9999px;
+        background: #e2e8f0;
+        overflow: hidden;
+        position: relative;
+      }
+      html.dark #initial-splash .tb-bar {
+        background: #27272a;
+      }
+      #initial-splash .tb-bar-fill {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 50%;
+        border-radius: 9999px;
+        background: #4f46e5;
+        animation: tbSplashSweep 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+      html.dark #initial-splash .tb-bar-fill {
+        background: #818cf8;
+      }
+      @keyframes tbSplashSweep {
+        0% { transform: translateX(-110%); }
+        100% { transform: translateX(220%); }
+      }
     </style>
+    <script>
+      try {
+        if (localStorage.getItem('theme') === 'dark') {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body>
+    <div id="initial-splash" role="status" aria-label="TrackBook loading">
+      <div class="tb-icon">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19a1 1 0 0 1 1 1v15.5a1.5 1.5 0 0 1-1.5 1.5H6.5A2.5 2.5 0 0 1 4 18.5v-13Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" />
+          <path d="M4 17.5A2.5 2.5 0 0 1 6.5 15H20" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+          <path d="M8.5 8h7M8.5 11.25h4.75" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+        </svg>
+      </div>
+      <h1 class="tb-title"><span class="tb-track">TRACK</span><span>BOOK</span></h1>
+      <div class="tb-divider"></div>
+      <p class="tb-tagline">Your Personal and Professional Ledger</p>
+      <div class="tb-bar"><div class="tb-bar-fill"></div></div>
+    </div>
     <div id="root"></div>
     <script>
       // Fail-safe: If the app doesn't load within 12 seconds, show a recovery button
       setTimeout(() => {
         const root = document.getElementById('root');
         if (root && root.innerHTML === '') {
+          const splash = document.getElementById('initial-splash');
+          if (splash) splash.remove();
           root.innerHTML = `
-            <div style="min-h-screen; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 20px; font-family: sans-serif; text-align: center; background: #f8fafc;">
+            <div style="min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 20px; font-family: sans-serif; text-align: center; background: #f8fafc;">
               <div style="background: white; padding: 30px; border-radius: 20px; border: 1px solid #e2e8f0; box-shadow: 0 10px 25px rgba(0,0,0,0.05); max-width: 320px;">
                 <h2 style="margin: 0 0 10px 0; color: #1e293b; font-size: 18px;">Loading taking too long?</h2>
                 <p style="margin: 0 0 20px 0; color: #64748b; font-size: 14px;">If you see a blank screen, there might be a connection issue or old data stuck in your browser.</p>
-                <button onclick="window.location.reload()" style="width: 100%; padding: 12px; background: #3b82f6; color: white; border: none; border-radius: 12px; font-weight: bold; cursor: pointer; margin-bottom: 10px;">Try Refreshing</button>
+                <button onclick="window.location.reload()" style="width: 100%; padding: 12px; background: #4f46e5; color: white; border: none; border-radius: 12px; font-weight: bold; cursor: pointer; margin-bottom: 10px;">Try Refreshing</button>
                 <button onclick="clearAppCache()" style="width: 100%; padding: 12px; background: white; color: #ef4444; border: 1px solid #fecaca; border-radius: 12px; font-weight: bold; cursor: pointer;">Clear Local Data</button>
               </div>
             </div>

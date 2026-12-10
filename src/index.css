@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700&family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Poppins:wght@400;500;600;700;800&family=Outfit:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap');
 @import "tailwindcss";
 @variant dark (&:where(.dark, .dark *));
 @plugin "@tailwindcss/typography";
@@ -45,6 +44,19 @@
   animation: progressMoving 1.5s infinite ease-in-out;
 }
 
+@keyframes splashSweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.animate-splash-sweep {
+  animation: splashSweep 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 @keyframes tourHandTap {
   0%, 100% {
     transform: translate(0px, 0px) scale(1) rotate(-14deg);
@@ -78,4 +90,94 @@
 
 .animate-tour-tap-ripple {
   animation: tourTapRipple 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@property --gemini-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes geminiBorderRotate {
+  0% {
+    --gemini-angle: 0deg;
+  }
+  100% {
+    --gemini-angle: 360deg;
+  }
+}
+
+.gemini-border-card,
+.gemini-border-row {
+  position: relative !important;
+  transform: translateZ(0) !important;
+  isolation: isolate;
+}
+
+.gemini-border-card::before,
+.gemini-border-row::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 20px;
+  padding: 2.5px;
+  background: conic-gradient(
+    from var(--gemini-angle),
+    rgba(99, 102, 241, 0.16) 0deg,
+    rgba(99, 102, 241, 0.16) 230deg,
+    #6366f1 310deg,
+    #4f46e5 345deg,
+    rgba(99, 102, 241, 0.16) 360deg
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  animation: geminiBorderRotate 2s linear infinite;
+  pointer-events: none;
+  z-index: 30;
+}
+
+.gemini-border-row::before {
+  inset: 1px 2px;
+  border-radius: 14px;
+}
+
+.gemini-border-card::after,
+.gemini-border-row::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 20px;
+  padding: 4px;
+  background: conic-gradient(
+    from var(--gemini-angle),
+    transparent 0deg,
+    transparent 240deg,
+    rgba(99, 102, 241, 0.55) 320deg,
+    rgba(79, 70, 229, 0.65) 345deg,
+    transparent 360deg
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  filter: blur(4px);
+  animation: geminiBorderRotate 2s linear infinite;
+  pointer-events: none;
+  z-index: 29;
+}
+
+.gemini-border-row::after {
+  inset: 1px 2px;
+  border-radius: 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-splash-sweep,
+  .animate-progress-smooth,
+  .animate-tour-hand-tap,
+  .animate-tour-tap-ripple {
+    animation: none !important;
+  }
 }

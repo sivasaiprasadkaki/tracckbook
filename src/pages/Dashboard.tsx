@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useRef, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useMemo, useEffect, useCallback, lazy, Suspense } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { 
   Plus, 
@@ -67,27 +67,20 @@ import {
   Compass
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import ReactMarkdown from 'react-markdown';
 import { cn, formatCurrency, vibrate } from '../lib/utils';
 import { parseReceipt, parseMultipleReceipts } from '../services/gemini';
-import { processAndOcrImage } from '../services/ocrService';
 import { supabase } from '../lib/supabase';
 import { uploadToCloudinary, getOptimizedCloudinaryUrl, getExportOptimizedCloudinaryUrl, getUserCloudinaryFolder } from '../services/cloudinary';
-import imageCompression from 'browser-image-compression';
-import XLSX from 'xlsx-js-style';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import html2canvas from 'html2canvas';
-import { backgroundExportManager } from '../services/exportManager';
+import { backgroundExportManager, buildTransactionsWorksheet } from '../services/exportManager';
 import DownloadCenter, { DownloadCenterTrigger } from '../components/DownloadCenter';
 import MediaPickerSheet from '../components/MediaPickerSheet';
 import { CountryCodePicker, COUNTRIES, Country } from '../components/CountryCodePicker';
 import { PhoneComingSoonModal } from '../components/PhoneComingSoonModal';
-import { addPdfBrandingFooter } from '../utils/pdfBranding';
 import { PdfExportQualityModal } from '../components/PdfExportQualityModal';
-import { buildTransactionsWorksheet } from '../services/exportManager';
 import TransactionProcessingModal, { ProcessingStep } from '../components/TransactionProcessingModal';
-import PdfPageSelectorModal from '../components/PdfPageSelectorModal';
+
+const ReactMarkdown = lazy(() => import('react-markdown'));
+const PdfPageSelectorModal = lazy(() => import('../components/PdfPageSelectorModal'));
 import {
   SpotlightTour,
   TourUpdateBanner,
@@ -1241,29 +1234,23 @@ const MobileTransactionRow = React.memo(({
   return (
     <motion.div
       id={`entry-${t.id}`}
-      initial={{ opacity: 0, y: 16 }}
+      initial={false}
       animate={
         isCurrentlyDeleting 
           ? { opacity: 0, x: -100, scale: 0.9, height: 0, margin: 0, padding: 0 } 
-          : isJustEdited
-            ? { scale: [1, 1.08, 1.08, 1], y: 0, opacity: 1 }
-            : { opacity: 1, y: 0, scale: 1 }
+          : { opacity: 1, y: 0, scale: 1 }
       }
-      transition={
-        isJustEdited
-          ? { duration: 1.5, times: [0, 0.2, 0.8, 1], ease: "easeInOut" }
-          : { duration: 0.4, ease: [0.16, 1, 0.3, 1], delay: Math.min(index * 0.03, 0.35) }
-      }
+      transition={{ duration: 0.16, ease: "easeOut" }}
       onMouseDown={() => onTouchStart(t.id)}
       onMouseUp={onTouchEnd}
       onTouchStart={() => onTouchStart(t.id)}
       onTouchEnd={onTouchEnd}
       onClick={() => onClick(t.id)}
       className={cn(
-        "rounded-[20px] border shadow-sm relative transition-all select-none overflow-hidden hover:scale-[1.005] duration-200 cursor-pointer",
+        "rounded-[20px] border shadow-sm relative transition-colors select-none overflow-hidden duration-150 cursor-pointer",
         isCurrentlyDeleting ? "border-transparent bg-transparent" : "p-4.5 sm:p-5",
         isJustEdited
-          ? (theme === 'dark' ? "border-indigo-500 ring-4 ring-indigo-500/40 bg-indigo-950/30 font-bold" : "border-indigo-500 ring-4 ring-indigo-500/30 bg-indigo-50/40 shadow-xl font-bold")
+          ? (theme === 'dark' ? "gemini-border-card bg-zinc-950 border-transparent shadow-lg" : "gemini-border-card bg-white border-transparent shadow-lg")
           : selected
             ? (theme === 'dark' ? "border-indigo-500 ring-2 ring-indigo-500/40 bg-indigo-950/20" : "border-indigo-500 ring-2 ring-indigo-500/20 bg-indigo-50/20 shadow-md") 
             : (theme === 'dark' ? "bg-zinc-950 border-zinc-900 hover:border-zinc-800" : "bg-white border-slate-100 hover:border-slate-200")
@@ -1511,19 +1498,13 @@ const DesktopTransactionRow = React.memo(({
       animate={
         isCurrentlyDeleting 
           ? { opacity: 0, x: -50, scale: 0.95 } 
-          : isJustEdited
-            ? { scale: [1, 1.05, 1.05, 1], y: 0, opacity: 1 }
-            : { opacity: 1, x: 0, scale: 1, y: 0 }
+          : { opacity: 1, x: 0, scale: 1, y: 0 }
       }
-      transition={
-        isJustEdited
-          ? { duration: 1.5, times: [0, 0.2, 0.8, 1], ease: "easeInOut" }
-          : { duration: 0.35, ease: [0.16, 1, 0.3, 1], delay: Math.min(index * 0.03, 0.35) }
-      }
+      transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1], delay: Math.min(index * 0.03, 0.35) }}
       className={cn(
         "group transition-all",
         isJustEdited
-          ? (theme === 'dark' ? "bg-indigo-950/40 border-l-4 border-indigo-500 font-bold" : "bg-indigo-50/50 border-l-4 border-indigo-500 font-bold")
+          ? (theme === 'dark' ? "gemini-border-row bg-indigo-950/15" : "gemini-border-row bg-indigo-50/25")
           : theme === 'dark' ? "hover:bg-slate-800/30" : "hover:bg-slate-50/50",
         selected && (theme === 'dark' ? "bg-indigo-900/10" : "bg-indigo-50/50"),
         isCurrentlyDeleting && "pointer-events-none opacity-50"
@@ -2818,6 +2799,65 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     const intervalId = setInterval(updateCountdown, 1000);
     return () => clearInterval(intervalId);
   }, [shareExpiryTime, activeBookId]);
+
+  const [showImageWarningModal, setShowImageWarningModal] = useState(false);
+  const [imageLayoutConfirmed, setImageLayoutConfirmed] = useState(false);
+  const [showSharePreferenceModal, setShowSharePreferenceModal] = useState(false);
+  const [isGlobalDragging, setIsGlobalDragging] = useState(false);
+  const [showFlyingAttachmentAnim, setShowFlyingAttachmentAnim] = useState(false);
+  const dragCounterRef = useRef(0);
+
+  // Global Drag & Drop listener (ChatGPT style)
+  useEffect(() => {
+    const handleDragEnter = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dragCounterRef.current += 1;
+      if (e.dataTransfer && e.dataTransfer.items && e.dataTransfer.items.length > 0) {
+        setIsGlobalDragging(true);
+      }
+    };
+    const handleDragLeave = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dragCounterRef.current -= 1;
+      if (dragCounterRef.current <= 0) {
+        setIsGlobalDragging(false);
+        dragCounterRef.current = 0;
+      }
+    };
+    const handleDragOver = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    const handleDrop = (e: DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dragCounterRef.current = 0;
+      setIsGlobalDragging(false);
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        handleBillFiles(e.dataTransfer.files);
+        setShowFlyingAttachmentAnim(true);
+        setTimeout(() => setShowFlyingAttachmentAnim(false), 1200);
+        if (!showForm) {
+          setShowForm('in');
+          setTransactionDate(safeToDateTimeLocal(new Date()));
+        }
+      }
+    };
+
+    window.addEventListener('dragenter', handleDragEnter);
+    window.addEventListener('dragleave', handleDragLeave);
+    window.addEventListener('dragover', handleDragOver);
+    window.addEventListener('drop', handleDrop);
+    return () => {
+      window.removeEventListener('dragenter', handleDragEnter);
+      window.removeEventListener('dragleave', handleDragLeave);
+      window.removeEventListener('dragover', handleDragOver);
+      window.removeEventListener('drop', handleDrop);
+    };
+  }, [showForm]);
+
   const [transactionTypeFilter, setTransactionTypeFilter] = useState<'all' | 'in' | 'out'>('all');
   const [transactionDurationFilter, setTransactionDurationFilter] = useState('All');
   const getTodayDateString = () => {
@@ -4393,19 +4433,46 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         {
           id: 'form-bill-upload',
           selector: '[data-tour="form-bill-upload"]',
-          title: 'How to Upload Bill & Receipt Images',
-          description: 'Tap this dashed box to upload up to 6 bill photos (Camera or Gallery) or import pages from any PDF (up to 500 MB). Tap any uploaded image to zoom, use < > arrows to reorder, or tap X to remove.',
+          title: 'Attach Bill Photos & PDFs (Max 6)',
+          description: 'Keep proof of every transaction safely linked to your entry. Tap this dashed area to attach photos or PDF pages:',
+          highlights: [
+            {
+              label: 'Photos (Camera or Gallery)',
+              detail: 'Capture a bill live or pick up to 6 images (JPG, PNG, WEBP). Tap any thumbnail to zoom/rotate, use < > arrows to reorder, or X to remove.',
+            },
+            {
+              label: 'PDF Files (up to 500 MB)',
+              detail: 'Upload any multi-page PDF invoice—TrackBook opens a Page Selector so you can pick the exact pages you need and attaches them automatically.',
+            },
+          ],
           preferredPlacement: 'top',
           interactive: true,
           showHandPointer: true,
-          actionHint: 'Tap here to try attaching a photo/PDF, or tap Next',
+          actionHint: 'Tap here to try uploading a photo or PDF, or tap Next',
         },
         {
           id: 'form-image-layout',
           selector: '[data-tour="form-image-layout"]',
-          title: 'PDF Image Layout (MERGE vs. SPLIT)',
-          description: 'When you upload 2 or more bill photos, choose MERGE (2 bills side-by-side per PDF page) or SPLIT (1 full page per bill) for clean PDF exports.',
+          title: 'How SPLIT & MERGE Work (2+ Photos)',
+          description: 'When you add 2 or more photos/PDF pages, MERGE unlocks automatically. Here is exactly how your exported PDF changes:',
+          visualDemo: 'split-vs-merge',
+          highlights: [
+            {
+              label: 'SPLIT (Without Merge)',
+              detail: '2 photos create 2 separate full PDF pages (Page 1 = Img 1, Page 2 = Img 2). Best for detailed full-page invoices.',
+            },
+            {
+              label: 'MERGE (Unlocks at 2+ Photos)',
+              detail: 'Combines 2 photos side-by-side onto 1 single PDF page with a live preview—ideal for small receipts or front & back bills.',
+            },
+          ],
+          confirmCheckboxLabel: 'I understand: With 2 photos, SPLIT makes 2 separate PDF pages and MERGE puts both side-by-side on 1 PDF page.',
+          requireActionLabel: 'Tick checkbox to unlock Next',
           preferredPlacement: 'top',
+          interactive: true,
+          actionHint: selectedImages.length >= 2
+            ? '2+ photos detected! Try tapping MERGE or SPLIT above, then tick the checkbox'
+            : 'MERGE unlocks automatically once you attach 2+ photos/PDFs',
         },
         {
           id: 'form-save-btn',
@@ -4470,7 +4537,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           id: 'reports-export-pdf',
           selector: '[data-tour="reports-export-pdf"]',
           title: 'Export as PDF Statement',
-          description: 'Tap here to generate a printable business PDF statement—complete with attached receipt images—and track it in Download Center.',
+          description: 'Generate a printable PDF of all attached bill photos & PDF pages using each entry’s SPLIT (page-by-page) or MERGE (2 side-by-side) layout—choose Original or Compressed quality and track it in Download Center.',
           preferredPlacement: 'top',
         },
         {
@@ -4613,7 +4680,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     }
 
     return cashbookSteps;
-  }, [activeBookId, currentTabName, showForm, tourCreatedBookId, showBookMenu, showImportDropdown, showImportModal, showExcelImportModal, isTourAmountFilled, isTourDetailsFilled, tourLiveTotals]);
+  }, [activeBookId, currentTabName, showForm, tourCreatedBookId, showBookMenu, showImportDropdown, showImportModal, showExcelImportModal, isTourAmountFilled, isTourDetailsFilled, tourLiveTotals, selectedImages.length]);
 
   // 1. Live Supabase Realtime WebSocket Channels: Cross-device instant sync (Mobile <-> Desktop)
   useEffect(() => {
@@ -4971,17 +5038,24 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       lastWeek.setDate(lastWeek.getDate() - 7);
 
       if (transactionDurationFilter === 'Today') {
-        matchesDuration = t.date >= today;
+        matchesDuration = t.date.getFullYear() === today.getFullYear() && 
+                          t.date.getMonth() === today.getMonth() && 
+                          t.date.getDate() === today.getDate();
       } else if (transactionDurationFilter === 'Yesterday') {
-        matchesDuration = t.date >= yesterday && t.date < today;
+        const yest = new Date(today);
+        yest.setDate(yest.getDate() - 1);
+        matchesDuration = t.date.getFullYear() === yest.getFullYear() && 
+                          t.date.getMonth() === yest.getMonth() && 
+                          t.date.getDate() === yest.getDate();
       } else if (transactionDurationFilter === 'Last Week') {
-        matchesDuration = t.date >= lastWeek;
+        const weekAgo = new Date(today);
+        weekAgo.setDate(weekAgo.getDate() - 7);
+        matchesDuration = t.date >= weekAgo && t.date <= now;
       } else if (transactionDurationFilter === 'Custom' && customFilterDate) {
-        // Parse custom date string "YYYY-MM-DD"
         const [cy, cm, cd] = customFilterDate.split('-').map(Number);
-        const filterDateStart = new Date(cy, cm - 1, cd);
-        const filterDateEnd = new Date(cy, cm - 1, cd + 1);
-        matchesDuration = t.date >= filterDateStart && t.date < filterDateEnd;
+        matchesDuration = t.date.getFullYear() === cy && 
+                          t.date.getMonth() === cm - 1 && 
+                          t.date.getDate() === cd;
       }
 
       return matchesSearch && matchesType && matchesCategory && matchesDuration;
@@ -5451,7 +5525,11 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     uploadSingleImageInBackground(blobUrl, transactionId, cloudinaryFolder);
   };
 
-  const handleAddTransaction = async (e?: React.FormEvent, bypassDuplicateCheck: boolean = false) => {
+  const handleAddTransaction = async (
+    e?: React.FormEvent,
+    bypassDuplicateCheck: boolean = false,
+    confirmedLayoutOverride?: 'split' | 'merge'
+  ) => {
     if (e && e.preventDefault) e.preventDefault();
     if (!activeBookId || !showForm || !session) return;
 
@@ -5487,6 +5565,14 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     }
 
     setFormErrors({});
+
+    const effectiveImageLayout: 'split' | 'merge' = confirmedLayoutOverride || imageLayout;
+
+    // Warning popup if 2+ images are attached and imageLayout not yet confirmed
+    if (selectedImages.length >= 2 && !imageLayoutConfirmed && !confirmedLayoutOverride) {
+      setShowImageWarningModal(true);
+      return;
+    }
 
     const finalCategory = category === 'Custom' ? customCategory : category;
     const finalMode = mode === 'Custom' ? customMode : mode;
@@ -5562,7 +5648,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       mode: finalMode,
       date: dateObj,
       images: initialImages,
-      imageLayout: imageLayout,
+      imageLayout: effectiveImageLayout,
       source: isEdit ? (editingTransaction.source || 'Manual') : 'Manual'
     };
 
@@ -5594,7 +5680,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         category: finalCategory || 'General',
         mode: finalMode,
         date: dateObj,
-        image_layout: imageLayout,
+        image_layout: effectiveImageLayout,
         user_id: session.user.id,
         cashbook_id: activeBookId,
         source: 'Manual'
@@ -5761,7 +5847,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           mode: finalMode,
           date: dateObj,
           images: finalImages,
-          imageLayout: imageLayout
+          imageLayout: effectiveImageLayout
         };
 
         // Step 4: Update Supabase entries table
@@ -5777,7 +5863,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
 
           const { error: entryError } = await supabase
             .from('entries')
-            .update({ ...payload, image_layout: imageLayout })
+            .update({ ...payload, image_layout: effectiveImageLayout })
             .eq('id', editId);
 
           if (entryError) {
@@ -5819,7 +5905,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
             category: finalCategory || 'General',
             mode: finalMode,
             date: dateObj,
-            image_layout: imageLayout,
+            image_layout: effectiveImageLayout,
             images: finalImages
           } : t));
         }
@@ -5963,7 +6049,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           };
 
           let entryError: any = null;
-          const firstTry = await supabase.from('entries').insert([{ ...payload, image_layout: imageLayout }]);
+          const firstTry = await supabase.from('entries').insert([{ ...payload, image_layout: effectiveImageLayout }]);
           entryError = firstTry.error;
 
           if (entryError && (entryError.code === '42703' || entryError.message?.toLowerCase().includes('column'))) {
@@ -6212,7 +6298,8 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     }
   };
 
-  const handleGenerateShareCode = async () => {
+  const handleGenerateShareCode = async (withNameParam?: boolean | React.MouseEvent) => {
+    const withName = typeof withNameParam === 'boolean' ? withNameParam : true;
     if (selectedList.length === 0 || !session) return;
     if (isGenerating) return; // Atomic loading lock protection
     setIsGenerating(true);
@@ -6221,7 +6308,15 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     try {
       const nowIso = new Date().toISOString();
       const ids = selectedList.map(t => t.id).filter(Boolean);
-      const signature = generateEntriesSignature(ids);
+      const baseSignature = generateEntriesSignature(ids);
+      const signature = `${baseSignature}_${withName ? 'named' : 'anon'}`;
+
+      const rowMatchesPreference = (row: any) => {
+        if (!Array.isArray(row?.entries_json) || row.entries_json.length === 0) return false;
+        const firstEntry = row.entries_json[0];
+        const rowIsAnon = firstEntry?.is_anonymous === true || (!firstEntry?.author_name && !firstEntry?.user_name);
+        return rowIsAnon === !withName;
+      };
 
       // Run cleanup on expired entries first
       try {
@@ -6247,8 +6342,11 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           .gt('expires_at', nowIso);
 
         if (!primaryErr && primaryData && primaryData.length > 0) {
-          existingActiveSession = primaryData[0];
-          console.log('[ShareCode] Primary matching session found:', existingActiveSession.share_code);
+          const matchedRow = primaryData.find(rowMatchesPreference);
+          if (matchedRow) {
+            existingActiveSession = matchedRow;
+            console.log('[ShareCode] Primary matching session found:', existingActiveSession.share_code);
+          }
         } else if (primaryErr && (primaryErr.code === '42703' || primaryErr.message?.includes('column') || primaryErr.message?.includes('does not exist'))) {
           console.warn('[ShareCode] entries_signature column missing on select, using client-side fallback matching...');
           // Fallback querying user's active codes of this cashbook
@@ -6262,7 +6360,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
             existingActiveSession = fallbackData.find((row: any) => {
               if (!Array.isArray(row.entries_json)) return false;
               const rowIds = row.entries_json.map((e: any) => e.id).filter(Boolean);
-              return generateEntriesSignature(rowIds) === signature;
+              return generateEntriesSignature(rowIds) === baseSignature && rowMatchesPreference(row);
             });
           }
         }
@@ -6277,7 +6375,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         setShareExpiryTime(expiryTime);
         
         setRestoredMessage("Previous active share session restored");
-        setTimeout(() => setRestoredMessage(''), 4000);
+        setTimeout(() => setRestoredMessage(''), 3000);
 
         if (activeBookId) {
           localStorage.setItem(`trackbook_share_session_${activeBookId}`, JSON.stringify({
@@ -6313,7 +6411,8 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       const expiryTime = Date.now() + 5 * 60 * 1000;
       const createdAt = new Date().toISOString();
       
-      const authorName = (userName || session.user.user_metadata?.full_name || session.user.user_metadata?.name || session.user.email?.split('@')[0] || '').trim();
+      const resolvedAuthorName = (userName || session.user.user_metadata?.full_name || session.user.user_metadata?.name || session.user.email?.split('@')[0] || '').trim();
+      const authorName = withName ? resolvedAuthorName : null;
 
       const payload: any = {
         share_code: code,
@@ -6334,8 +6433,9 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           date: t.date,
           image_layout: t.imageLayout || 'split',
           images: t.images || [],
-          author_name: authorName,
-          user_name: authorName
+          is_anonymous: !withName,
+          author_name: withName ? resolvedAuthorName : '',
+          user_name: withName ? resolvedAuthorName : ''
         }))
       };
 
@@ -6361,7 +6461,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       setGeneratedCode(code);
       setShareExpiryTime(expiryTime);
       setRestoredMessage("New share session generated");
-      setTimeout(() => setRestoredMessage(''), 4000);
+      setTimeout(() => setRestoredMessage(''), 3000);
 
       // Save current active share session to localStorage
       if (activeBookId) {
@@ -6444,16 +6544,30 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         return;
       }
 
-      // Resolve original author's name (User A)
-      let authorName = (
-        sharedRow.user_name || 
-        sharedRow.author_name || 
-        (Array.isArray(entriesToImport) && (entriesToImport[0]?.author_name || entriesToImport[0]?.user_name)) || 
-        ''
-      ).trim();
+      // Check whether User A explicitly shared "Without Name" (anonymously)
+      const isAnonymousShare =
+        (Array.isArray(entriesToImport) &&
+          entriesToImport.some(
+            (e: any) =>
+              e?.is_anonymous === true ||
+              (('author_name' in (e || {}) || 'user_name' in (e || {})) &&
+                !e?.author_name &&
+                !e?.user_name)
+          )) ||
+        (sharedRow && 'user_name' in sharedRow && !sharedRow.user_name && !sharedRow.author_name);
 
-      // Fallback: look up author name from profiles or cashbooks if missing on legacy share records
-      if (!authorName && sharedRow.created_by) {
+      // Resolve original author's name (User A) ONLY when shared "With Name"
+      let authorName = isAnonymousShare
+        ? ''
+        : (
+            sharedRow.user_name || 
+            sharedRow.author_name || 
+            (Array.isArray(entriesToImport) && (entriesToImport[0]?.author_name || entriesToImport[0]?.user_name)) || 
+            ''
+          ).trim();
+
+      // Fallback: look up author name from profiles or cashbooks ONLY if NOT an anonymous share
+      if (!isAnonymousShare && !authorName && sharedRow.created_by) {
         try {
           const { data: profile } = await supabase
             .from('profiles')
@@ -6466,7 +6580,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         } catch (_) {}
       }
 
-      if (!authorName && sharedRow.created_by) {
+      if (!isAnonymousShare && !authorName && sharedRow.created_by) {
         try {
           const { data: cb } = await supabase
             .from('cashbooks')
@@ -6576,7 +6690,8 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           // Rule 4: Skip duplicates entirely
           skippedDuplicatesCount++;
         } else {
-          const entryAuthor = (t.author_name || t.user_name || authorName || '').trim();
+          const entryIsAnon = isAnonymousShare || t?.is_anonymous === true;
+          const entryAuthor = entryIsAnon ? '' : (t.author_name || t.user_name || authorName || '').trim();
           const originalDesc = (t.description || '').trim();
           let finalDesc = originalDesc;
           if (entryAuthor) {
@@ -6821,6 +6936,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     }
     setTransactionDate(safeToDateTimeLocal(new Date()));
     setSelectedImages([]);
+    setImageLayoutConfirmed(false);
     setFormErrors({});
   };
 
@@ -6835,7 +6951,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
   const handleBillFiles = (files: FileList | File[]) => {
     const filesArray = Array.from(files);
     const pdfFile = filesArray.find(f => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'));
-    const imageFiles = filesArray.filter(f => f.type && f.type.startsWith('image/'));
+    const imageFiles = filesArray.filter(f => (f.type && f.type.startsWith('image/')) || /\.(jpe?g|png|gif|webp|bmp|heic|heif|avif)$/i.test(f.name || ''));
+
+    dragCounterRef.current = 0;
+    setIsGlobalDragging(false);
 
     if (pdfFile) {
       setPdfForPageSelector(pdfFile);
@@ -6843,17 +6962,22 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     }
 
     if (imageFiles.length > 0) {
-      const newImages: string[] = [...selectedImages];
-      const availableSlots = Math.max(0, 6 - newImages.length);
-      const filesToAdd = imageFiles.slice(0, availableSlots);
+      setSelectedImages(prev => {
+        const newImages: string[] = [...prev];
+        const availableSlots = Math.max(0, 6 - newImages.length);
+        const filesToAdd = imageFiles.slice(0, availableSlots);
 
-      filesToAdd.forEach(file => {
-        const blobUrl = URL.createObjectURL(file);
-        imageFilesRef.current[blobUrl] = file;
-        newImages.push(blobUrl);
+        filesToAdd.forEach(file => {
+          const blobUrl = URL.createObjectURL(file);
+          imageFilesRef.current[blobUrl] = file;
+          newImages.push(blobUrl);
+        });
+
+        return newImages;
       });
-
-      setSelectedImages(newImages);
+      setImageLayoutConfirmed(false);
+      setShowFlyingAttachmentAnim(true);
+      setTimeout(() => setShowFlyingAttachmentAnim(false), 1100);
     }
   };
 
@@ -6876,7 +7000,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     setExcelSuccessCount(null);
 
     try {
-      const data = await file.arrayBuffer();
+      const [{ default: XLSX }, data] = await Promise.all([
+        import('xlsx-js-style'),
+        file.arrayBuffer(),
+      ]);
       const workbook = XLSX.read(data, { type: 'array', cellDates: true });
       const firstSheetName = workbook.SheetNames[0];
       if (!firstSheetName) {
@@ -7245,7 +7372,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       currentPage += pagesUsed;
     }
 
-    const ws = buildTransactionsWorksheet(filteredTransactions, transactionPageMap);
+    const [{ default: XLSX }, ws] = await Promise.all([
+      import('xlsx-js-style'),
+      buildTransactionsWorksheet(filteredTransactions, transactionPageMap),
+    ]);
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Transactions");
@@ -7262,6 +7392,12 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       
       // Yield to the browser main thread to render the loading backdrop/popup instantly
       await new Promise(r => setTimeout(r, 60));
+
+      // Dynamically load jsPDF + branding footer only when exporting PDF
+      const [{ jsPDF }, { addPdfBrandingFooter }] = await Promise.all([
+        import('jspdf'),
+        import('../utils/pdfBranding'),
+      ]);
 
       // Feature 11: PDF Object/Stream Compression enabled internally
       const doc = new jsPDF({ compress: true });
@@ -7305,7 +7441,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
 
       // Inline visual asset helper for jsPDF alias mapping (Feature 5: Prevent Duplicate Embedded Assets)
       const addOptimizedImageToDoc = (
-        pdfDoc: jsPDF,
+        pdfDoc: any,
         img: HTMLImageElement | string,
         alias: string,
         x: number,
@@ -8755,7 +8891,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                         <span>Deselect All</span>
                       </button>
                       <button
-                        onClick={() => setShowShareModal(true)}
+                        onClick={() => { setGeneratedCode(''); setShareExpiryTime(null); setCountdownText(''); setShowShareModal(true); }}
                         className={cn(
                           "flex items-center gap-2 px-4 h-11 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 transition-all hover:scale-[1.02] active:scale-[0.98] whitespace-nowrap text-sm cursor-pointer duration-200",
                           theme === 'dark' ? "shadow-none" : "shadow-lg shadow-indigo-100"
@@ -10263,7 +10399,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
 
                     <div className="pt-4">
                       <button
-                        onClick={handleGenerateShareCode}
+                        onClick={() => setShowSharePreferenceModal(true)}
                         disabled={selectedList.length === 0}
                         className={cn(
                           "w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl font-black tracking-wider text-xs uppercase transition-all shadow-md shadow-indigo-100 dark:shadow-none cursor-pointer",
@@ -12569,6 +12705,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                     )}>
                       <button
                         type="button"
+                        data-tour="form-merge-btn"
                         disabled={selectedImages.length < 2}
                         onClick={() => setImageLayout('merge')}
                         className={cn(
@@ -12586,6 +12723,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                       </button>
                       <button
                         type="button"
+                        data-tour="form-split-btn"
                         onClick={() => setImageLayout('split')}
                         className={cn(
                           "flex-1 py-2 rounded-lg font-bold transition-all text-[10px] flex items-center justify-center gap-2",
@@ -13446,7 +13584,9 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                       "text-sm leading-relaxed prose prose-slate dark:prose-invert max-w-none transition-colors duration-300",
                       theme === 'dark' ? "text-slate-300" : "text-black"
                     )}>
-                      <ReactMarkdown>{helpResponse}</ReactMarkdown>
+                      <Suspense fallback={<p className="text-xs text-slate-400">Loading response...</p>}>
+                        <ReactMarkdown>{helpResponse}</ReactMarkdown>
+                      </Suspense>
                     </div>
                   </motion.div>
                 )}
@@ -13815,7 +13955,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                       Cancel
                     </button>
                     <button
-                      onClick={handleGenerateShareCode}
+                      onClick={() => setShowSharePreferenceModal(true)}
                       disabled={isGenerating}
                       className={cn(
                         "flex-1 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold transition-all flex items-center justify-center gap-2 cursor-pointer text-xs sm:text-sm",
@@ -13991,7 +14131,7 @@ Open TrackBook → Import Shared Entries`)}`}
                 <span>None</span>
               </button>
               <button
-                onClick={() => setShowShareModal(true)}
+                onClick={() => { setGeneratedCode(''); setShareExpiryTime(null); setCountdownText(''); setShowShareModal(true); }}
                 className="flex flex-col items-center justify-center h-16 rounded-[18px] transition-all font-bold font-sans text-[10px] tracking-wider uppercase gap-1.5 bg-indigo-600 border border-indigo-650 text-white cursor-pointer hover:bg-indigo-700 active:scale-95 duration-150 shadow-lg shadow-indigo-600/20"
               >
                 <Share size={16} />
@@ -14492,31 +14632,35 @@ Open TrackBook → Import Shared Entries`)}`}
         theme={theme}
       />
 
-      {/* PDF Page Selector Modal for Bill / Receipt Attachment (supports up to 500 MB) */}
-      <PdfPageSelectorModal
-        isOpen={isPdfSelectorOpen}
-        file={pdfForPageSelector}
-        onClose={() => {
-          setIsPdfSelectorOpen(false);
-          setPdfForPageSelector(null);
-        }}
-        onPagesSelected={(pageFiles: File[]) => {
-          const newImages: string[] = [...selectedImages];
-          const availableSlots = Math.max(0, 6 - newImages.length);
-          const filesToAdd = pageFiles.slice(0, availableSlots);
-          filesToAdd.forEach(file => {
-            pdfExtractedFilesRef.current.add(file);
-            const blobUrl = URL.createObjectURL(file);
-            imageFilesRef.current[blobUrl] = file;
-            newImages.push(blobUrl);
-          });
-          setSelectedImages(newImages);
-          setIsPdfSelectorOpen(false);
-          setPdfForPageSelector(null);
-        }}
-        maxAllowed={Math.max(1, 6 - selectedImages.length)}
-        theme={theme}
-      />
+      {/* PDF Page Selector Modal for Bill / Receipt Attachment (lazy-loaded on demand so pdfjs-dist never slows initial load) */}
+      {isPdfSelectorOpen && (
+        <Suspense fallback={null}>
+          <PdfPageSelectorModal
+            isOpen={isPdfSelectorOpen}
+            file={pdfForPageSelector}
+            onClose={() => {
+              setIsPdfSelectorOpen(false);
+              setPdfForPageSelector(null);
+            }}
+            onPagesSelected={(pageFiles: File[]) => {
+              const newImages: string[] = [...selectedImages];
+              const availableSlots = Math.max(0, 6 - newImages.length);
+              const filesToAdd = pageFiles.slice(0, availableSlots);
+              filesToAdd.forEach(file => {
+                pdfExtractedFilesRef.current.add(file);
+                const blobUrl = URL.createObjectURL(file);
+                imageFilesRef.current[blobUrl] = file;
+                newImages.push(blobUrl);
+              });
+              setSelectedImages(newImages);
+              setIsPdfSelectorOpen(false);
+              setPdfForPageSelector(null);
+            }}
+            maxAllowed={Math.max(1, 6 - selectedImages.length)}
+            theme={theme}
+          />
+        </Suspense>
+      )}
 
       {/* Premium Media Picker Action Sheet */}
       <MediaPickerSheet
@@ -14905,6 +15049,133 @@ Open TrackBook → Import Shared Entries`)}`}
         onFinish={handleFinishTour}
         onSkip={handleSkipTour}
       />
+
+      {/* 2+ Images Warning Modal (Split vs Merge) */}
+      {showImageWarningModal && (
+        <div className="fixed inset-0 z-[600] flex items-center justify-center p-4 backdrop-blur-md bg-black/60">
+          <div className={cn("w-full max-w-md rounded-3xl p-6 shadow-2xl space-y-6 text-center border", theme === 'dark' ? "bg-zinc-950 border-zinc-900 text-white" : "bg-white border-slate-100 text-zinc-900")}>
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 flex items-center justify-center border border-indigo-100 dark:border-indigo-900/40">
+              <ImageIcon size={28} />
+            </div>
+            <div className="space-y-2">
+              <h3 className="text-lg font-black tracking-tight">Multiple Images Detected ({selectedImages.length})</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Meru morethan 1 images add chesaru, meru split lo unchudam anukuntunnara ledha merge cheddam anukuntunnara?
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setImageLayout('split');
+                  setImageLayoutConfirmed(true);
+                  setShowImageWarningModal(false);
+                  handleAddTransaction(undefined, true, 'split');
+                }}
+                className="py-3 px-4 rounded-xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/50 dark:bg-indigo-950/30 text-indigo-600 dark:text-indigo-400 font-bold text-xs hover:bg-indigo-100 transition-all cursor-pointer"
+              >
+                Split Layout
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setImageLayout('merge');
+                  setImageLayoutConfirmed(true);
+                  setShowImageWarningModal(false);
+                  handleAddTransaction(undefined, true, 'merge');
+                }}
+                className="py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs transition-all cursor-pointer shadow-md shadow-indigo-500/20"
+              >
+                Merge Layout
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Share Preference Modal (With Name vs Anonymous) */}
+      {showSharePreferenceModal && (
+        <div className="fixed inset-0 z-[600] flex items-center justify-center p-4 backdrop-blur-md bg-black/60">
+          <div className={cn("w-full max-w-md rounded-3xl p-6 shadow-2xl space-y-6 text-center border", theme === 'dark' ? "bg-zinc-950 border-zinc-900 text-white" : "bg-white border-slate-100 text-zinc-900")}>
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 flex items-center justify-center border border-indigo-100 dark:border-indigo-900/40">
+              <Share size={26} />
+            </div>
+            <div className="space-y-2">
+              <h3 className="text-lg font-black tracking-tight">Share Entries Preference</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Would you like to share with your name or anonymously (without name)?
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSharePreferenceModal(false);
+                  handleGenerateShareCode(false);
+                }}
+                className="py-3 px-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-zinc-900 text-slate-700 dark:text-slate-300 font-bold text-xs hover:bg-slate-100 transition-all cursor-pointer"
+              >
+                Without Name
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSharePreferenceModal(false);
+                  handleGenerateShareCode(true);
+                }}
+                className="py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs transition-all cursor-pointer shadow-md shadow-indigo-500/20"
+              >
+                With Name
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Global Drag & Drop Transparent Overlay */}
+      <AnimatePresence>
+        {isGlobalDragging && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[9999] bg-slate-900/20 dark:bg-black/35 backdrop-blur-[2px] flex flex-col items-center justify-center p-6 text-center select-none pointer-events-none"
+          >
+            <div className="fixed inset-3 sm:inset-5 rounded-3xl border-2 border-dashed border-indigo-500/80 dark:border-indigo-400/80 pointer-events-none" />
+            <motion.div
+              initial={{ scale: 0.92, y: 8 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.92, y: 8 }}
+              className="px-8 py-6 rounded-3xl bg-white/85 dark:bg-zinc-900/85 backdrop-blur-md border border-indigo-200/80 dark:border-indigo-800/70 shadow-2xl flex flex-col items-center max-w-md"
+            >
+              <div className="w-16 h-16 rounded-2xl bg-indigo-600/15 border border-indigo-500/40 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mb-3 animate-bounce">
+                <Upload size={32} />
+              </div>
+              <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white tracking-tight mb-1">
+                Drop Bill or Receipt Here
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 font-medium leading-relaxed">
+                Release to attach multiple images or PDFs directly to Bills / Attachments ({selectedImages.length}/6 attached).
+              </p>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Flying Attachment Animation */}
+      <AnimatePresence>
+        {showFlyingAttachmentAnim && (
+          <motion.div
+            initial={{ opacity: 1, scale: 0.85, x: '-50%', y: '-50%', top: '50%', left: '50%' }}
+            animate={{ opacity: [1, 1, 0], scale: [0.85, 1.15, 0.35], top: ['50%', '62%', '72%'], left: ['50%', '50%', '48%'] }}
+            transition={{ duration: 0.85, ease: "easeInOut" }}
+            className="fixed z-[9999] px-4 py-3 bg-indigo-600/95 backdrop-blur-md text-white rounded-2xl shadow-2xl flex items-center gap-2 border border-white/40 pointer-events-none"
+          >
+            <Paperclip size={18} className="animate-bounce" />
+            <span className="text-xs font-black tracking-wide">Added to Bills / Attachments!</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

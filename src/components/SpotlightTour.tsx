@@ -26,6 +26,12 @@ export interface TourStep {
   actionHint?: string;
   /** Optional short badge label shown in place of Next while requireAction is true */
   requireActionLabel?: string;
+  /** Optional structured key points rendered below description for clear scanning */
+  highlights?: { label: string; detail: string }[];
+  /** Optional interactive visual diagram shown inside the tooltip card */
+  visualDemo?: 'split-vs-merge';
+  /** When provided, renders a required confirmation checkbox that locks Next until ticked */
+  confirmCheckboxLabel?: string;
 }
 
 export interface TourModalCoach {
@@ -213,8 +219,16 @@ export function SpotlightTour({
   const [viewport, setViewport] = useState(getViewportSize);
   const [isInputFocused, setIsInputFocused] = useState(false);
   const [isCoachCollapsed, setIsCoachCollapsed] = useState(false);
+  const [confirmedStepIds, setConfirmedStepIds] = useState<Record<string, boolean>>({});
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const activeElementRef = useRef<HTMLElement | null>(null);
+
+  // Reset per-tour checkbox confirmations whenever the tour is closed / restarted
+  useEffect(() => {
+    if (!isOpen) {
+      setConfirmedStepIds({});
+    }
+  }, [isOpen]);
 
   // Filter steps down to elements that actually exist & are visible when tour opens or steps change.
   // Uses staggered retries + a lightweight MutationObserver so Framer Motion page transitions
@@ -250,7 +264,9 @@ export function SpotlightTour({
               s.title === nextResolved[idx].title &&
               s.description === nextResolved[idx].description &&
               s.actionHint === nextResolved[idx].actionHint &&
-              s.requireActionLabel === nextResolved[idx].requireActionLabel
+              s.requireActionLabel === nextResolved[idx].requireActionLabel &&
+              s.visualDemo === nextResolved[idx].visualDemo &&
+              s.confirmCheckboxLabel === nextResolved[idx].confirmCheckboxLabel
           );
         return same ? prev : nextResolved;
       });
@@ -658,7 +674,8 @@ export function SpotlightTour({
         e.preventDefault();
         handleSkip();
       } else if (e.key === 'ArrowRight') {
-        if (currentStep?.requireAction) return;
+        const needsCheckbox = Boolean(currentStep?.confirmCheckboxLabel && !confirmedStepIds[currentStep.id]);
+        if (currentStep?.requireAction || needsCheckbox) return;
         e.preventDefault();
         handleNext();
       } else if (e.key === 'ArrowLeft') {
@@ -668,7 +685,7 @@ export function SpotlightTour({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, modalCoach, currentStep?.requireAction, allowSkip, handleSkip, handleNext, handleBack]);
+  }, [isOpen, modalCoach, currentStep?.requireAction, currentStep?.confirmCheckboxLabel, currentStep?.id, confirmedStepIds, allowSkip, handleSkip, handleNext, handleBack]);
 
   if (!isOpen) return null;
 
@@ -848,7 +865,8 @@ export function SpotlightTour({
   const progressPct = Math.round(((stepIndex + 1) / resolvedSteps.length) * 100);
   const maskId = 'trackbook-spotlight-cutout-mask';
   const isInteractiveStep = Boolean((currentStep.interactive || currentStep.requireAction) && spotRect);
-  const isActionRequired = Boolean(currentStep.requireAction && spotRect);
+  const isCheckboxRequired = Boolean(currentStep.confirmCheckboxLabel && !confirmedStepIds[currentStep.id]);
+  const isActionRequired = Boolean((currentStep.requireAction && spotRect) || isCheckboxRequired);
   const showHand = Boolean(currentStep.showHandPointer && spotRect && !isInputFocused);
 
   // Compute safe screen coordinates for the animated tapping hand pointer right over the target button
@@ -1084,7 +1102,7 @@ export function SpotlightTour({
       <div
         ref={tooltipRef}
         className={cn(
-          'fixed z-[152] pointer-events-auto w-[min(340px,calc(100vw-24px))] rounded-2xl border p-4 sm:p-5 shadow-2xl transition-[top,left,opacity] duration-200 ease-out motion-reduce:transition-none',
+          'fixed z-[152] pointer-events-auto w-[min(368px,calc(100vw-24px))] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-2xl border p-4 sm:p-5 shadow-2xl transition-[top,left,opacity] duration-200 ease-out motion-reduce:transition-none',
           theme === 'dark'
             ? 'bg-zinc-950 border-zinc-800 text-slate-100 shadow-black/60'
             : 'bg-white border-slate-200 text-slate-900 shadow-slate-900/20'
@@ -1215,6 +1233,188 @@ export function SpotlightTour({
         >
           {currentStep.description}
         </p>
+
+        {/* Visual 2-Photo PDF Comparison Diagram (SPLIT vs MERGE) */}
+        {currentStep.visualDemo === 'split-vs-merge' && (
+          <div className="mt-2.5 grid grid-cols-2 gap-2">
+            {/* Left Card: SPLIT (Without Merge -> 2 separate PDF pages) */}
+            <div
+              className={cn(
+                'rounded-xl border p-2.5 flex flex-col justify-between gap-2',
+                theme === 'dark'
+                  ? 'bg-zinc-900/80 border-zinc-800'
+                  : 'bg-slate-50 border-slate-200'
+              )}
+            >
+              <div>
+                <p className={cn('text-[10px] font-extrabold uppercase tracking-wider', theme === 'dark' ? 'text-slate-200' : 'text-slate-800')}>
+                  SPLIT (No Merge)
+                </p>
+                <p className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                  2 Photos → 2 Pages
+                </p>
+              </div>
+              <div className="flex items-center justify-center gap-1.5 py-1">
+                {/* Mini PDF Page 1 */}
+                <div
+                  className={cn(
+                    'w-[54px] h-[68px] rounded-md border p-1 flex flex-col items-center justify-between shadow-xs',
+                    theme === 'dark' ? 'bg-zinc-950 border-zinc-700' : 'bg-white border-slate-300'
+                  )}
+                >
+                  <span className="text-[7px] font-bold text-slate-400">Page 1</span>
+                  <div className="w-full flex-1 my-0.5 rounded-[3px] bg-indigo-500/15 border border-indigo-500/40 flex items-center justify-center text-[8px] font-extrabold text-indigo-600 dark:text-indigo-300">
+                    Img 1
+                  </div>
+                </div>
+                {/* Mini PDF Page 2 */}
+                <div
+                  className={cn(
+                    'w-[54px] h-[68px] rounded-md border p-1 flex flex-col items-center justify-between shadow-xs',
+                    theme === 'dark' ? 'bg-zinc-950 border-zinc-700' : 'bg-white border-slate-300'
+                  )}
+                >
+                  <span className="text-[7px] font-bold text-slate-400">Page 2</span>
+                  <div className="w-full flex-1 my-0.5 rounded-[3px] bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-[8px] font-extrabold text-emerald-600 dark:text-emerald-300">
+                    Img 2
+                  </div>
+                </div>
+              </div>
+              <p className={cn('text-[10px] leading-tight font-semibold', theme === 'dark' ? 'text-slate-300' : 'text-slate-600')}>
+                Each photo gets 1 full PDF page
+              </p>
+            </div>
+
+            {/* Right Card: MERGE (2+ Photos -> 1 single side-by-side PDF page) */}
+            <div
+              className={cn(
+                'rounded-xl border p-2.5 flex flex-col justify-between gap-2',
+                theme === 'dark'
+                  ? 'bg-indigo-950/30 border-indigo-800/70'
+                  : 'bg-indigo-50/70 border-indigo-200'
+              )}
+            >
+              <div>
+                <p className={cn('text-[10px] font-extrabold uppercase tracking-wider', theme === 'dark' ? 'text-indigo-300' : 'text-indigo-700')}>
+                  MERGE (2+ Photos)
+                </p>
+                <p className="text-[10px] font-medium text-indigo-600/80 dark:text-indigo-300/80">
+                  2 Photos → 1 Page
+                </p>
+              </div>
+              <div className="flex items-center justify-center py-1">
+                {/* Single Mini PDF Page with 2 Bills Side by Side */}
+                <div
+                  className={cn(
+                    'w-[96px] h-[68px] rounded-md border p-1 flex flex-col justify-between shadow-xs',
+                    theme === 'dark' ? 'bg-zinc-950 border-indigo-500/60' : 'bg-white border-indigo-300'
+                  )}
+                >
+                  <span className="text-[7px] font-bold text-indigo-500 text-center">Page 1 Only</span>
+                  <div className="grid grid-cols-2 gap-1 flex-1 my-0.5">
+                    <div className="rounded-[3px] bg-indigo-500/15 border border-indigo-500/40 flex items-center justify-center text-[8px] font-extrabold text-indigo-600 dark:text-indigo-300">
+                      Img 1
+                    </div>
+                    <div className="rounded-[3px] bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-[8px] font-extrabold text-emerald-600 dark:text-emerald-300">
+                      Img 2
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <p className={cn('text-[10px] leading-tight font-semibold', theme === 'dark' ? 'text-indigo-200' : 'text-indigo-800')}>
+                Both photos side-by-side on 1 page
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Structured Scannable Points (e.g. Photos/PDFs & SPLIT/MERGE breakdown) */}
+        {currentStep.highlights && currentStep.highlights.length > 0 && (
+          <div
+            className={cn(
+              'mt-2.5 rounded-xl border divide-y text-left',
+              theme === 'dark'
+                ? 'bg-zinc-900/70 border-zinc-800 divide-zinc-800'
+                : 'bg-slate-50/90 border-slate-200/80 divide-slate-200/70'
+            )}
+          >
+            {currentStep.highlights.map((item, idx) => (
+              <div key={idx} className="px-3 py-2 text-[12px] leading-snug">
+                <span
+                  className={cn(
+                    'font-bold',
+                    theme === 'dark' ? 'text-indigo-300' : 'text-indigo-700'
+                  )}
+                >
+                  {item.label}:{' '}
+                </span>
+                <span className={theme === 'dark' ? 'text-slate-300' : 'text-slate-600'}>
+                  {item.detail}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Mandatory Understanding Confirmation Checkbox (locks Next until ticked) */}
+        {currentStep.confirmCheckboxLabel && (
+          <label
+            className={cn(
+              'mt-3 flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer select-none transition-colors min-h-[44px]',
+              confirmedStepIds[currentStep.id]
+                ? theme === 'dark'
+                  ? 'bg-emerald-950/35 border-emerald-700/70 text-emerald-200'
+                  : 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : theme === 'dark'
+                ? 'bg-indigo-950/30 border-indigo-700/70 text-slate-200 hover:bg-indigo-950/50'
+                : 'bg-indigo-50/70 border-indigo-200 text-slate-800 hover:bg-indigo-50'
+            )}
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(confirmedStepIds[currentStep.id])}
+              onChange={(e) => {
+                vibrate(15);
+                const checked = e.target.checked;
+                setConfirmedStepIds((prev) => ({ ...prev, [currentStep.id]: checked }));
+              }}
+              className="mt-0.5 w-4 h-4 rounded accent-indigo-600 shrink-0 cursor-pointer"
+            />
+            <span className="text-[12px] font-semibold leading-snug">
+              {currentStep.confirmCheckboxLabel}
+            </span>
+          </label>
+        )}
+
+        {/* Mandatory Understanding Confirmation Checkbox (locks Next until ticked) */}
+        {currentStep.confirmCheckboxLabel && (
+          <label
+            className={cn(
+              'mt-3 flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer select-none transition-colors min-h-[44px]',
+              confirmedStepIds[currentStep.id]
+                ? theme === 'dark'
+                  ? 'bg-emerald-950/35 border-emerald-700/70 text-emerald-200'
+                  : 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                : theme === 'dark'
+                ? 'bg-indigo-950/30 border-indigo-700/70 text-slate-200 hover:bg-indigo-950/50'
+                : 'bg-indigo-50/70 border-indigo-200 text-slate-800 hover:bg-indigo-50'
+            )}
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(confirmedStepIds[currentStep.id])}
+              onChange={(e) => {
+                vibrate(15);
+                const checked = e.target.checked;
+                setConfirmedStepIds((prev) => ({ ...prev, [currentStep.id]: checked }));
+              }}
+              className="mt-0.5 w-4 h-4 rounded accent-indigo-600 shrink-0 cursor-pointer"
+            />
+            <span className="text-[12px] font-semibold leading-snug">
+              {currentStep.confirmCheckboxLabel}
+            </span>
+          </label>
+        )}
 
         {/* Live Interactive Prompt Hint */}
         {isInteractiveStep && currentStep.actionHint && (
