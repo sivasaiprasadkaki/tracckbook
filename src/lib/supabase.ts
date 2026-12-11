@@ -10,51 +10,153 @@ const isConfigured = (url: string | undefined, key: string | undefined) => {
   return true;
 };
 
+const isInvalidRefreshTokenMessage = (msg: string | undefined | null): boolean => {
+  if (!msg) return false;
+  const lower = String(msg).toLowerCase();
+  return (
+    lower.includes('invalid refresh token') ||
+    lower.includes('refresh token not found') ||
+    lower.includes('refresh_token_not_found') ||
+    lower.includes('invalid_grant') ||
+    lower.includes('refresh token')
+  );
+};
+
 export const clearSupabaseAuthStorage = () => {
-  if (typeof window !== 'undefined' && window.localStorage) {
+  if (typeof window === 'undefined') return;
+  const cleanStorage = (store: Storage | undefined) => {
+    if (!store) return;
     try {
       const keysToRemove: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key && (key.startsWith('sb-') || key.endsWith('-auth-token'))) {
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i);
+        if (key && (key.startsWith('sb-') || key.endsWith('-auth-token') || key.includes('supabase.auth.token'))) {
           keysToRemove.push(key);
         }
       }
-      keysToRemove.forEach(k => {
-        localStorage.removeItem(k);
-        console.warn(`[Supabase Safety] Cleaned up corrupt session key: ${k}`);
+      keysToRemove.forEach((k) => {
+        store.removeItem(k);
       });
-    } catch (e) {
-      console.error('[Supabase Safety] Error clearing storage:', e);
-    }
-  }
+    } catch (_) {}
+  };
+  cleanStorage(window.localStorage);
+  cleanStorage(window.sessionStorage);
 };
 
 const dynamicStorage = {
   getItem: (key: string): string | null => {
     if (typeof window === 'undefined') return null;
-    const rememberMe = localStorage.getItem('supabase_remember_me') !== 'false';
-    const val = rememberMe ? localStorage.getItem(key) : sessionStorage.getItem(key);
-    return val;
+    try {
+      const rememberMe = localStorage.getItem('supabase_remember_me') !== 'false';
+      const val = rememberMe
+        ? (localStorage.getItem(key) ?? sessionStorage.getItem(key))
+        : (sessionStorage.getItem(key) ?? localStorage.getItem(key));
+      if (!val) return null;
+
+      // Validate auth token payload so corrupt or refresh-token-less entries are purged before GoTrue tries to refresh them
+      if (key.startsWith('sb-') || key.endsWith('-auth-token')) {
+        try {
+          const parsed = JSON.parse(val);
+          if (parsed && typeof parsed === 'object' && !parsed.refresh_token && !parsed.currentSession?.refresh_token) {
+            localStorage.removeItem(key);
+            sessionStorage.removeItem(key);
+            return null;
+          }
+        } catch {
+          localStorage.removeItem(key);
+          sessionStorage.removeItem(key);
+          return null;
+        }
+      }
+      return val;
+    } catch {
+      return null;
+    }
   },
   setItem: (key: string, value: string): void => {
     if (typeof window === 'undefined') return;
-    const rememberMe = localStorage.getItem('supabase_remember_me') !== 'false';
-    if (rememberMe) {
-      localStorage.setItem(key, value);
-    } else {
-      sessionStorage.setItem(key, value);
-    }
+    try {
+      const rememberMe = localStorage.getItem('supabase_remember_me') !== 'false';
+      if (rememberMe) {
+        localStorage.setItem(key, value);
+      } else {
+        sessionStorage.setItem(key, value);
+      }
+    } catch (_) {}
   },
   removeItem: (key: string): void => {
     if (typeof window === 'undefined') return;
-    localStorage.removeItem(key);
-    sessionStorage.removeItem(key);
+    try {
+      localStorage.removeItem(key);
+      sessionStorage.removeItem(key);
+    } catch (_) {}
   }
 };
 
+// Suppress unhandled promise rejections caused by stale Supabase refresh tokens in the browser
+if (typeof window !== 'undefined') {
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event?.reason;
+    const msg = reason?.message || reason?.error_description || (typeof reason === 'string' ? reason : '');
+    if (isInvalidRefreshTokenMessage(msg)) {
+      event.preventDefault();
+      clearSupabaseAuthStorage();
+    }
+  });
+}
+
 const createWrappedSupabaseClient = () => {
   if (!isConfigured(supabaseUrl, supabaseAnonKey)) return null;
+
+  // Custom fetch wrapper that retries transient network errors and intercepts 400/401 refresh_token errors
+  const safeSupabaseFetch: typeof fetch = async (input, init) => {
+    const urlStr = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : (input as Request)?.url || '');
+    const method = (init?.method || (typeof input !== 'string' && !(input instanceof URL) ? (input as Request)?.method : 'GET') || 'GET').toUpperCase();
+    const isIdempotent = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+    const maxAttempts = isIdempotent ? 3 : 2;
+
+    let res: Response | null = null;
+    let lastErr: any = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        res = await fetch(input, init);
+        lastErr = null;
+        break;
+      } catch (err: any) {
+        lastErr = err;
+        const isAborted = Boolean(init?.signal?.aborted || err?.name === 'AbortError');
+        const msg = String(err?.message || '');
+        const isTransientNetwork =
+          !isAborted &&
+          (msg.includes('Failed to fetch') ||
+            msg.includes('NetworkError') ||
+            msg.includes('Load failed') ||
+            err?.name === 'TypeError');
+
+        if (!isTransientNetwork || attempt >= maxAttempts) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, attempt === 1 ? 350 : 900));
+      }
+    }
+
+    if (!res) {
+      throw lastErr || new TypeError('Failed to fetch');
+    }
+
+    try {
+      if (urlStr.includes('/auth/v1/token') && (res.status === 400 || res.status === 401)) {
+        const cloned = res.clone();
+        const body = await cloned.json().catch(() => null);
+        const errText = body?.message || body?.msg || body?.error_description || body?.error_code || '';
+        if (isInvalidRefreshTokenMessage(errText)) {
+          clearSupabaseAuthStorage();
+        }
+      }
+    } catch (_) {}
+    return res;
+  };
 
   const client = createClient(supabaseUrl, supabaseAnonKey, {
     auth: {
@@ -62,8 +164,33 @@ const createWrappedSupabaseClient = () => {
       persistSession: true,
       autoRefreshToken: true,
       detectSessionInUrl: true
+    },
+    global: {
+      fetch: safeSupabaseFetch
     }
   });
+
+  // Wrap internal GoTrueClient _callRefreshToken & _recoverAndRefresh so stale tokens never throw unhandled AuthApiError
+  const authAny = client.auth as any;
+  if (typeof authAny._callRefreshToken === 'function') {
+    const origCallRefresh = authAny._callRefreshToken.bind(authAny);
+    authAny._callRefreshToken = async (...args: any[]) => {
+      try {
+        const result = await origCallRefresh(...args);
+        if (result?.error && isInvalidRefreshTokenMessage(result.error.message)) {
+          clearSupabaseAuthStorage();
+          return { data: { session: null }, error: null };
+        }
+        return result;
+      } catch (err: any) {
+        if (isInvalidRefreshTokenMessage(err?.message)) {
+          clearSupabaseAuthStorage();
+          return { data: { session: null }, error: null };
+        }
+        throw err;
+      }
+    };
+  }
 
   // Wrap getSession to handle refresh token invalidation and prevent null-destructure crashes
   const originalGetSession = client.auth.getSession.bind(client.auth);
@@ -72,30 +199,38 @@ const createWrappedSupabaseClient = () => {
       const res = await originalGetSession();
       if (res?.error) {
         const errMsg = res.error.message || '';
-        if (
-          errMsg.includes('Invalid Refresh Token') || 
-          errMsg.includes('Refresh Token Not Found') ||
-          errMsg.includes('invalid_grant') ||
-          errMsg.includes('Refresh token')
-        ) {
-          console.warn('[Supabase Auth Safety] Invalid refresh token detected from getSession, auto-clearing corrupt local storage.');
+        if (isInvalidRefreshTokenMessage(errMsg)) {
           clearSupabaseAuthStorage();
-          res.data = { session: null };
+          return { data: { session: null }, error: null } as any;
         }
       }
       return res;
     } catch (err: any) {
-      console.error('[Supabase Auth Safety] getSession threw exception:', err);
       const errMsg = err?.message || '';
-      if (
-        errMsg.includes('Invalid Refresh Token') || 
-        errMsg.includes('Refresh Token Not Found') ||
-        errMsg.includes('invalid_grant') ||
-        errMsg.includes('Refresh token')
-      ) {
+      if (isInvalidRefreshTokenMessage(errMsg)) {
         clearSupabaseAuthStorage();
+        return { data: { session: null }, error: null } as any;
       }
       return { data: { session: null }, error: err };
+    }
+  };
+
+  // Wrap getUser for the same refresh token safety
+  const originalGetUser = client.auth.getUser.bind(client.auth);
+  client.auth.getUser = async (jwt?: string) => {
+    try {
+      const res = await originalGetUser(jwt);
+      if (res?.error && isInvalidRefreshTokenMessage(res.error.message)) {
+        clearSupabaseAuthStorage();
+        return { data: { user: null }, error: null } as any;
+      }
+      return res;
+    } catch (err: any) {
+      if (isInvalidRefreshTokenMessage(err?.message)) {
+        clearSupabaseAuthStorage();
+        return { data: { user: null }, error: null } as any;
+      }
+      return { data: { user: null }, error: err } as any;
     }
   };
 
@@ -110,4 +245,3 @@ if (!supabase) {
     key: supabaseAnonKey ? (supabaseAnonKey === 'your_supabase_anon_key' ? 'Placeholder' : 'Present') : 'Missing'
   });
 }
-

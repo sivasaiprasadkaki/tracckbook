@@ -15,6 +15,7 @@ import {
   Clock,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { formatISTDate, formatISTTime } from '../utils/dateTime';
 import {
   TimePeriodFilter,
   AnalyticsBook,
@@ -169,7 +170,7 @@ export default function DashboardHome({
                 <Clock size={13} />
                 Last Updated:{' '}
                 {lastUpdatedAt
-                  ? lastUpdatedAt.toLocaleTimeString('en-IN', {
+                  ? formatISTTime(lastUpdatedAt, {
                       hour: '2-digit',
                       minute: '2-digit',
                       second: '2-digit',
@@ -390,7 +391,7 @@ export default function DashboardHome({
                     </p>
                     <p className="text-xs text-[#748197] truncate mt-0.5">
                       {tx.bookName} · {tx.category || 'Other'} · {tx.mode || 'Cash'} ·{' '}
-                      {tx.parsedDate.toLocaleDateString('en-IN', {
+                      {formatISTDate(tx.parsedDate, {
                         day: '2-digit',
                         month: 'short',
                         year: 'numeric',

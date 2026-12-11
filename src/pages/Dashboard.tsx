@@ -5,6 +5,18 @@
 
 import React, { useState, useRef, useMemo, useEffect, useCallback, lazy, Suspense } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
+import {
+  IST_OFFSET_MS,
+  createISTDate,
+  formatISTDate,
+  formatISTDateTime,
+  formatISTDateTime12h,
+  formatISTTime,
+  getISTDateKey,
+  getISTDateParts,
+  parseISTDateTimeLocal,
+  toISTDateTimeLocal
+} from '../utils/dateTime';
 import { 
   Plus, 
   Minus, 
@@ -251,61 +263,25 @@ interface Cashbook {
 }
 
 function safeFormatDate(dateVal: any, options?: Intl.DateTimeFormatOptions, locales: string = 'en-IN'): string {
-  if (!dateVal) return 'N/A';
-  try {
-    const d = typeof dateVal === 'string' || typeof dateVal === 'number' ? new Date(dateVal) : dateVal;
-    if (d instanceof Date && !isNaN(d.getTime())) {
-      return d.toLocaleDateString(locales, options);
-    }
-  } catch (e) {
-    console.error(e);
-  }
-  return 'N/A';
+  return formatISTDate(dateVal, options, locales);
 }
 
 function safeFormatTime(dateVal: any, options?: Intl.DateTimeFormatOptions, locales: string = 'en-IN'): string {
-  if (!dateVal) return 'N/A';
-  try {
-    const d = typeof dateVal === 'string' || typeof dateVal === 'number' ? new Date(dateVal) : dateVal;
-    if (d instanceof Date && !isNaN(d.getTime())) {
-      return d.toLocaleTimeString(locales, options);
-    }
-  } catch (e) {
-    console.error(e);
-  }
-  return 'N/A';
+  return formatISTTime(dateVal, options, locales);
 }
 
 function formatDateTime12h(dateVal: any): string {
-  if (!dateVal) return 'N/A';
-  try {
-    const d = typeof dateVal === 'string' || typeof dateVal === 'number' ? new Date(dateVal) : dateVal;
-    if (d instanceof Date && !isNaN(d.getTime())) {
-      const day = String(d.getDate()).padStart(2, '0');
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const year = d.getFullYear();
-      let hours = d.getHours();
-      const minutes = String(d.getMinutes()).padStart(2, '0');
-      const ampm = hours >= 12 ? 'PM' : 'AM';
-      hours = hours % 12;
-      hours = hours ? hours : 12;
-      const formattedHours = String(hours).padStart(2, '0');
-      return `${day}-${month}-${year} ${formattedHours}:${minutes} ${ampm}`;
-    }
-  } catch (e) {
-    console.error(e);
-  }
-  return 'N/A';
+  return formatISTDateTime12h(dateVal);
 }
 
 function formatDisplayDateTime(val: string): string {
   if (!val) {
-    const now = new Date();
-    const day = String(now.getDate()).padStart(2, '0');
-    const month = String(now.getMonth() + 1).padStart(2, '0');
-    const year = now.getFullYear();
-    let hours = now.getHours();
-    const minutes = String(now.getMinutes()).padStart(2, '0');
+    const p = getISTDateParts(new Date());
+    const day = String(p.day).padStart(2, '0');
+    const month = String(p.month).padStart(2, '0');
+    const year = p.year;
+    let hours = p.hours;
+    const minutes = String(p.minutes).padStart(2, '0');
     const ampm = hours >= 12 ? 'PM' : 'AM';
     hours = hours % 12;
     hours = hours ? hours : 12;
@@ -540,25 +516,24 @@ const CashbookListCard = React.memo(({
 });
 CashbookListCard.displayName = 'CashbookListCard';
 
-// Ultra-fast client-side compression (completes in ~40ms, shrinks images to <100KB for sub-5s cloud uploads)
+// Preserve exact original image quality — never compress or downscale user photos/bills!
+// Only gently fit ultra-massive (>9.5MB) raw files so Cloudinary's 10MB unsigned limit never rejects the upload.
 async function compressImage(file: File): Promise<Blob | File> {
-  const sizeKB = file.size / 1024;
   if (!file.type || !file.type.startsWith('image/')) {
     return file;
   }
-  // If file is already tiny (< 60KB), no need to compress
-  if (file.size < 60 * 1024) {
+  const CLOUDINARY_SAFE_MAX_BYTES = 9.5 * 1024 * 1024; // 9.5 MB
+  if (file.size <= CLOUDINARY_SAFE_MAX_BYTES) {
     return file;
   }
 
   try {
-    const compressed = await new Promise<Blob | File>((resolve) => {
+    const fitted = await new Promise<Blob | File>((resolve) => {
       const img = new Image();
       const objUrl = URL.createObjectURL(file);
       img.onload = () => {
         URL.revokeObjectURL(objUrl);
-        // Optimize to 960px max dimension for crisp receipt text and lightning-fast <1s cloud upload
-        const maxDim = 960;
+        const maxDim = 3200;
         let w = img.width;
         let h = img.height;
         if (w > maxDim || h > maxDim) {
@@ -585,7 +560,7 @@ async function compressImage(file: File): Promise<Blob | File> {
           } else {
             resolve(file);
           }
-        }, 'image/jpeg', 0.70); // 70% JPEG quality produces ~50-90KB crisp files
+        }, 'image/jpeg', 0.95);
       };
       img.onerror = () => {
         URL.revokeObjectURL(objUrl);
@@ -593,28 +568,35 @@ async function compressImage(file: File): Promise<Blob | File> {
       };
       img.src = objUrl;
     });
-
-    if (compressed && compressed.size < file.size) {
-      console.log(`[FastCompress] Compressed ${file.name} from ${sizeKB.toFixed(1)}KB to ${(compressed.size / 1024).toFixed(1)}KB`);
-      return compressed;
-    }
+    return fitted;
   } catch (err) {
-    console.warn('[FastCompress] Canvas compression failed, falling back to original:', err);
+    console.warn('[OriginalQuality] Oversize safeguard fallback to original:', err);
   }
 
   return file;
 }
 
-// Generate lightweight thumbnail URL for Cloudinary images (w_200,q_auto,f_auto)
+// Generate crisp lightweight thumbnail URL for Cloudinary images
 function getCloudinaryThumbnail(url: string): string {
   if (!url || typeof url !== 'string') return url;
-  if (url.startsWith('blob:')) return url; // Let blob URLs render directly
-  if (url.includes('res.cloudinary.com') && url.includes('/upload/')) {
-    if (!url.includes('/w_200')) {
-      return url.replace('/upload/', '/upload/w_200,q_auto,f_auto/');
+  if (url.startsWith('blob:') || url.startsWith('data:')) return url;
+  return getOptimizedCloudinaryUrl(url, 'preview');
+}
+
+// Browser-cache preloader for instant 0ms attachment previews
+const preloadedAttachmentUrls = new Set<string>();
+function preloadAttachmentImages(urls: string[] | undefined | null) {
+  if (!urls || urls.length === 0 || typeof window === 'undefined') return;
+  for (const rawUrl of urls) {
+    if (!rawUrl || rawUrl.startsWith('blob:') || rawUrl.startsWith('data:')) continue;
+    const fullUrl = getOptimizedCloudinaryUrl(rawUrl, 'fullscreen');
+    if (fullUrl && !preloadedAttachmentUrls.has(fullUrl)) {
+      preloadedAttachmentUrls.add(fullUrl);
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = fullUrl;
     }
   }
-  return url;
 }
 
 // Ensure base64 string never lands in custom Supabase columns/attachments tables
@@ -781,7 +763,7 @@ function persistAttachmentCacheToStorage() {
 }
 
 /**
- * Optimized, memoized, viewport-prefetching and lazy-loaded Image component
+ * Instant, eager-loading Image component — zero loading spinner, full original quality in fullscreen preview
  */
 const OptimizedImage = React.memo(({
   src,
@@ -799,54 +781,34 @@ const OptimizedImage = React.memo(({
   [key: string]: any;
 }) => {
   const isLocal = !!(src && (src.startsWith('blob:') || src.startsWith('data:')));
-  const [isInView, setIsInView] = React.useState(isLocal || type === 'fullscreen');
   const [retryCount, setRetryCount] = React.useState(0);
   const [hasError, setHasError] = React.useState(false);
+  const [fullLoaded, setFullLoaded] = React.useState(isLocal);
   const imgRef = React.useRef<HTMLImageElement | null>(null);
 
   React.useEffect(() => {
-    if (!src || isLocal || type === 'fullscreen') {
-      setIsInView(true);
-      return;
+    setHasError(false);
+    setRetryCount(0);
+    if (isLocal) {
+      setFullLoaded(true);
+    } else if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+      setFullLoaded(true);
+    } else {
+      setFullLoaded(false);
     }
-    
-    // Fallback if IntersectionObserver is not supported
-    if (!('IntersectionObserver' in window)) {
-      setIsInView(true);
-      return;
-    }
-
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting) {
-          setIsInView(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: '200px' } // Prefetch when within 200px of viewport
-    );
-
-    if (imgRef.current) {
-      observer.observe(imgRef.current);
-    }
-
-    return () => {
-      observer.disconnect();
-    };
-  }, [src, isLocal, type]);
+  }, [src, isLocal]);
 
   const optimizedUrl = React.useMemo(() => {
-    if (!isInView || hasError) return ''; 
-    if (isLocal) return src; // Immediate instant display for local blob previews!
+    if (!src || hasError) return '';
+    if (isLocal) return src;
     const baseUrl = getOptimizedCloudinaryUrl(src, type);
     if (!baseUrl) return '';
     if (retryCount > 0) {
-      // Append a retry parameter to bypass cached load attempts that might have failed
       const sep = baseUrl.includes('?') ? '&' : '?';
       return `${baseUrl}${sep}retry=${retryCount}`;
     }
     return baseUrl;
-  }, [src, type, isInView, retryCount, hasError, isLocal]);
+  }, [src, type, retryCount, hasError, isLocal]);
 
   const handleError = () => {
     console.warn(`[ImageLoad] Failed to load ${src}. Attempt ${retryCount}/3`);
@@ -858,33 +820,14 @@ const OptimizedImage = React.memo(({
     if (retryCount < 3) {
       setTimeout(() => {
         setRetryCount(prev => prev + 1);
-      }, (retryCount + 1) * 1500); // 1.5s, 3s, 4.5s backoff
+      }, (retryCount + 1) * 1000);
     } else {
       setHasError(true);
     }
   };
 
-  const [isLoaded, setIsLoaded] = React.useState(false);
-  const [loadPct, setLoadPct] = React.useState(15);
-
-  React.useEffect(() => {
-    if (type !== 'fullscreen') return;
-    setIsLoaded(false);
-    setLoadPct(15);
-    const interval = setInterval(() => {
-      setLoadPct((prev) => {
-        if (prev >= 94) {
-          clearInterval(interval);
-          return 94;
-        }
-        return prev + Math.floor(Math.random() * 14 + 6);
-      });
-    }, 100);
-    return () => clearInterval(interval);
-  }, [type, src]);
-
   // Safe offline / failed visual fallback
-  if (hasError || (!src && isInView)) {
+  if (hasError || !src) {
     return (
       <div 
         className={cn(
@@ -892,7 +835,6 @@ const OptimizedImage = React.memo(({
           className
         )}
         onClick={() => {
-          // Allow clicks to re-attempt loader when connection resumes
           setHasError(false);
           setRetryCount(0);
           if (onClick) onClick();
@@ -906,71 +848,37 @@ const OptimizedImage = React.memo(({
   }
 
   if (type === 'fullscreen') {
-    const thumbUrl = getCloudinaryThumbnail(src);
+    const thumbUrl = !isLocal ? getCloudinaryThumbnail(src) : '';
     return (
       <div className="relative flex items-center justify-center m-auto max-w-full max-h-full">
-        {/* Instant low-res/thumbnail preview so image opens immediately */}
-        {thumbUrl && thumbUrl !== optimizedUrl && !isLoaded && (
+        {/* Instant cached thumbnail underneath only while full original finishes first network paint — no blur, no spinner */}
+        {thumbUrl && thumbUrl !== optimizedUrl && !fullLoaded && (
           <img
             src={thumbUrl}
             alt={alt}
-            className={cn(className, "filter blur-sm scale-95 opacity-60 transition-opacity duration-300 absolute inset-0 m-auto")}
+            loading="eager"
+            decoding="sync"
+            className={cn(className, "pointer-events-none select-none")}
           />
         )}
 
-        {/* Full-resolution Image */}
+        {/* Full-resolution untouched original image */}
         <img
           ref={imgRef}
-          src={optimizedUrl || 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'}
+          src={optimizedUrl}
           alt={alt}
-          className={cn(className, "transition-all duration-300", !isLoaded ? "opacity-0" : "opacity-100")}
+          className={cn(
+            className,
+            !fullLoaded && thumbUrl && thumbUrl !== optimizedUrl ? "absolute inset-0 m-auto opacity-0" : "opacity-100"
+          )}
           loading="eager"
           decoding="async"
-          onLoad={() => {
-            setLoadPct(100);
-            setIsLoaded(true);
-          }}
+          fetchPriority="high"
+          onLoad={() => setFullLoaded(true)}
           onError={handleError}
           onClick={onClick}
           {...props}
         />
-
-        {/* Centered Loading Ring with 0-100% Progress */}
-        {!isLoaded && !hasError && (
-          <div className="absolute inset-0 m-auto w-24 h-24 flex flex-col items-center justify-center pointer-events-none z-20">
-            <svg className="w-20 h-20 -rotate-90 transform" viewBox="0 0 100 100">
-              <circle
-                cx="50"
-                cy="50"
-                r="40"
-                stroke="currentColor"
-                strokeWidth="6"
-                fill="transparent"
-                className="text-white/20"
-              />
-              <circle
-                cx="50"
-                cy="50"
-                r="40"
-                stroke="currentColor"
-                strokeWidth="6"
-                strokeLinecap="round"
-                fill="transparent"
-                strokeDasharray={251.3}
-                strokeDashoffset={251.3 - (251.3 * loadPct) / 100}
-                className="text-indigo-400 transition-all duration-150"
-              />
-            </svg>
-            <div className="absolute inset-0 flex flex-col items-center justify-center">
-              <span className="text-sm font-black font-mono text-white leading-none">
-                {loadPct}%
-              </span>
-              <span className="text-[8px] font-black uppercase tracking-widest text-indigo-300 mt-0.5">
-                Loading
-              </span>
-            </div>
-          </div>
-        )}
       </div>
     );
   }
@@ -978,10 +886,10 @@ const OptimizedImage = React.memo(({
   return (
     <img
       ref={imgRef}
-      src={optimizedUrl || 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'}
+      src={optimizedUrl}
       alt={alt}
       className={className}
-      loading="lazy"
+      loading="eager"
       decoding="async"
       onError={handleError}
       onClick={onClick}
@@ -1135,8 +1043,11 @@ const AttachmentCell = React.memo(({
       ) : (
         <button 
           type="button"
+          onMouseEnter={() => preloadAttachmentImages(images)}
+          onTouchStart={() => preloadAttachmentImages(images)}
           onClick={(e) => {
             e.stopPropagation();
+            preloadAttachmentImages(images);
             setPreviewImages(images);
             setPreviewIndex(0);
             setPreviewRotation(0);
@@ -1368,8 +1279,11 @@ const MobileTransactionRow = React.memo(({
                 ) : (
                   <button 
                     type="button"
+                    onMouseEnter={() => preloadAttachmentImages(t.images!)}
+                    onTouchStart={() => preloadAttachmentImages(t.images!)}
                     onClick={(e) => {
                       e.stopPropagation();
+                      preloadAttachmentImages(t.images!);
                       setPreviewImages(t.images!);
                       setPreviewIndex(0);
                       setPreviewRotation(0);
@@ -1420,7 +1334,7 @@ const MobileTransactionRow = React.memo(({
             "text-[10px] font-bold tracking-tight transition-colors duration-300",
             theme === 'dark' ? "text-zinc-500" : "text-slate-400"
           )}>
-            {t.date.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true })}
+            {safeFormatTime(t.date, { hour: '2-digit', minute: '2-digit', hour12: true })}
           </span>
         </div>
 
@@ -1872,16 +1786,13 @@ const normalizeString = (str: any): string => {
     .replace(/\s+/g, ' ');
 };
 
-// Helper to normalize date to YYYY-MM-DD
+// Helper to normalize date to YYYY-MM-DD (canonical IST calendar day)
 const normalizeDate = (dateVal: any): string => {
   if (!dateVal) return '';
   try {
     const d = new Date(dateVal);
     if (isNaN(d.getTime())) return '';
-    const year = d.getUTCFullYear();
-    const month = String(d.getUTCMonth() + 1).padStart(2, '0');
-    const day = String(d.getUTCDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
+    return getISTDateKey(d);
   } catch (err) {
     return '';
   }
@@ -2861,11 +2772,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
   const [transactionTypeFilter, setTransactionTypeFilter] = useState<'all' | 'in' | 'out'>('all');
   const [transactionDurationFilter, setTransactionDurationFilter] = useState('All');
   const getTodayDateString = () => {
-    const d = new Date();
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    return `${yyyy}-${mm}-${dd}`;
+    return getISTDateKey(new Date());
   };
   const [customFilterDate, setCustomFilterDate] = useState<string>(getTodayDateString());
   const [transactionCategoryFilter, setTransactionCategoryFilter] = useState('All');
@@ -3158,9 +3065,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
   const [previewRotation, setPreviewRotation] = useState(0);
   const [previewZoom, setPreviewZoom] = useState(1);
 
-  // Keyboard navigation for Attachment Preview modal (Left/Right arrows and Escape)
+  // Preload all gallery images at full original quality immediately on open + keyboard navigation
   useEffect(() => {
     if (!previewImages || previewImages.length === 0) return;
+    preloadAttachmentImages(previewImages);
 
     const handlePreviewKeyDown = (e: KeyboardEvent) => {
       const activeTag = (document.activeElement as HTMLElement)?.tagName;
@@ -3243,39 +3151,27 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
   const parseAIDate = (dateStr: string | undefined): Date => {
     if (!dateStr) return new Date();
     
-    // Handle DD-MM-YYYY
+    // Handle DD-MM-YYYY explicitly in IST
     const parts = dateStr.split('-');
     if (parts.length === 3) {
-      const day = parseInt(parts[0]);
-      const month = parseInt(parts[1]) - 1; // JS months are 0-indexed
-      const year = parseInt(parts[2]);
-      const d = new Date(year, month, day);
-      if (!isNaN(d.getTime())) return d;
+      const p0 = parseInt(parts[0], 10);
+      const p1 = parseInt(parts[1], 10);
+      const p2 = parseInt(parts[2], 10);
+      if (!isNaN(p0) && !isNaN(p1) && !isNaN(p2)) {
+        const d = p0 > 1900
+          ? createISTDate(p0, p1, p2)
+          : createISTDate(p2, p1, p0);
+        if (!isNaN(d.getTime())) return d;
+      }
     }
     
-    // Fallback to standard parsing
-    const d = new Date(dateStr);
+    // Fallback to IST-safe parsing
+    const d = parseISTDateTimeLocal(dateStr);
     return isNaN(d.getTime()) ? new Date() : d;
   };
 
   const safeToDateTimeLocal = (date: Date | string | number) => {
-    try {
-      const d = new Date(date);
-      if (isNaN(d.getTime())) {
-        const now = new Date();
-        const offset = now.getTimezoneOffset();
-        const localized = new Date(now.getTime() - offset * 60 * 1000);
-        return localized.toISOString().slice(0, 16);
-      }
-      const offset = d.getTimezoneOffset();
-      const localized = new Date(d.getTime() - offset * 60 * 1000);
-      return localized.toISOString().slice(0, 16);
-    } catch (e) {
-      const now = new Date();
-      const offset = now.getTimezoneOffset();
-      const localized = new Date(now.getTime() - offset * 60 * 1000);
-      return localized.toISOString().slice(0, 16);
-    }
+    return toISTDateTimeLocal(date);
   };
 
   const safeUUID = () => {
@@ -3529,7 +3425,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     }
 
     try {
-      if (activeBookId && (!entriesCache.has(activeBookId) || entriesCache.get(activeBookId)?.length === 0 || !lastFetchTimeCache.has(activeBookId))) {
+      if (activeBookId && (!entriesCache.has(activeBookId) || entriesCache.get(activeBookId)?.length === 0)) {
         setIsEntriesLoading(true);
       }
       // Optimize: Only fetch cashbooks if not yet loaded or if force refresh is requested.
@@ -3682,22 +3578,24 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         if (activeBookId) {
           setIsEntriesLoading(false);
 
-          // Pre-warm browser image cache for top attachments so bill thumbnails render in 0ms
+          // Pre-warm browser image cache for top attachments (preview + full original) so previews open in 0ms
           try {
             const topUrls = (activeBookEntries || [])
-              .slice(0, 15)
+              .slice(0, 20)
               .flatMap((e: any) => {
                 const att = attachmentCache.get(e.id);
                 return att ? att.images : (e.images || []);
               })
               .filter(Boolean);
 
-            topUrls.slice(0, 12).forEach((url: string) => {
+            topUrls.slice(0, 15).forEach((url: string) => {
               if (url && typeof window !== 'undefined' && !url.startsWith('data:') && !url.startsWith('blob:')) {
-                const img = new Image();
-                img.src = getOptimizedCloudinaryUrl(url, 'preview');
+                const thumbImg = new Image();
+                thumbImg.decoding = 'async';
+                thumbImg.src = getOptimizedCloudinaryUrl(url, 'preview');
               }
             });
+            preloadAttachmentImages(topUrls.slice(0, 10));
           } catch (_) {}
         }
 
@@ -3783,7 +3681,6 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         console.log('[fetchData] Refresh completed loaded. Books count:', cashbooks.length);
       }
     } catch (error: any) {
-      console.error('Error fetching data from Supabase:', error);
       const errorMsg = error?.message || '';
       const isFailedToFetch = errorMsg.includes('Failed to fetch') || 
                               errorMsg.includes('NetworkError') || 
@@ -3791,7 +3688,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                               errorMsg === 'Failed to fetch';
       
       if (isFailedToFetch) {
-        console.warn('[fetchData] Failed to fetch live data from Supabase, attempting local cache fallback...');
+        console.warn('[fetchData] Transient Supabase network failure, using local cache fallback:', errorMsg);
         const savedBooks = localStorage.getItem(`cashbooks_${session.user.id}`);
         if (savedBooks) {
           try {
@@ -5028,34 +4925,22 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       // Category Filter
       const matchesCategory = transactionCategoryFilter === 'All' || t.category === transactionCategoryFilter;
 
-      // Duration Filter
+      // Duration Filter (canonical IST calendar days so Mobile and Desktop always match)
       let matchesDuration = true;
       const now = new Date();
-      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const yesterday = new Date(today);
-      yesterday.setDate(yesterday.getDate() - 1);
-      const lastWeek = new Date(today);
-      lastWeek.setDate(lastWeek.getDate() - 7);
+      const todayParts = getISTDateParts(now);
+      const txDateKey = getISTDateKey(t.date);
 
       if (transactionDurationFilter === 'Today') {
-        matchesDuration = t.date.getFullYear() === today.getFullYear() && 
-                          t.date.getMonth() === today.getMonth() && 
-                          t.date.getDate() === today.getDate();
+        matchesDuration = txDateKey === todayParts.dateKey;
       } else if (transactionDurationFilter === 'Yesterday') {
-        const yest = new Date(today);
-        yest.setDate(yest.getDate() - 1);
-        matchesDuration = t.date.getFullYear() === yest.getFullYear() && 
-                          t.date.getMonth() === yest.getMonth() && 
-                          t.date.getDate() === yest.getDate();
+        const yestKey = getISTDateKey(createISTDate(todayParts.year, todayParts.month, todayParts.day - 1, 12, 0, 0));
+        matchesDuration = txDateKey === yestKey;
       } else if (transactionDurationFilter === 'Last Week') {
-        const weekAgo = new Date(today);
-        weekAgo.setDate(weekAgo.getDate() - 7);
-        matchesDuration = t.date >= weekAgo && t.date <= now;
+        const weekAgoStart = createISTDate(todayParts.year, todayParts.month, todayParts.day - 7, 0, 0, 0, 0);
+        matchesDuration = t.date >= weekAgoStart && t.date <= now;
       } else if (transactionDurationFilter === 'Custom' && customFilterDate) {
-        const [cy, cm, cd] = customFilterDate.split('-').map(Number);
-        matchesDuration = t.date.getFullYear() === cy && 
-                          t.date.getMonth() === cm - 1 && 
-                          t.date.getDate() === cd;
+        matchesDuration = txDateKey === customFilterDate;
       }
 
       return matchesSearch && matchesType && matchesCategory && matchesDuration;
@@ -5448,8 +5333,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       let processedFile: File;
 
       if (isImage && !isPdfPage) {
-        const compressedBlob = await compressImage(file);
-        processedFile = new File([compressedBlob], file.name || 'compressed.jpg', { type: file.type || 'image/jpeg' });
+        const prepared = await compressImage(file);
+        processedFile = prepared === file
+          ? file
+          : new File([prepared], file.name || 'attachment.jpg', { type: prepared.type || file.type || 'image/jpeg' });
       } else {
         processedFile = file;
       }
@@ -5568,24 +5455,22 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
 
     const effectiveImageLayout: 'split' | 'merge' = confirmedLayoutOverride || imageLayout;
 
-    // Warning popup if 2+ images are attached and imageLayout not yet confirmed
-    if (selectedImages.length >= 2 && !imageLayoutConfirmed && !confirmedLayoutOverride) {
+    // Warning popup only if 2+ images are attached and user has NOT selected Merge layout (and hasn't already confirmed via popup)
+    if (selectedImages.length >= 2 && effectiveImageLayout !== 'merge' && !imageLayoutConfirmed && !confirmedLayoutOverride) {
       setShowImageWarningModal(true);
       return;
     }
 
     const finalCategory = category === 'Custom' ? customCategory : category;
     const finalMode = mode === 'Custom' ? customMode : mode;
-    const dateObj = new Date(transactionDate);
+    const dateObj = parseISTDateTimeLocal(transactionDate);
 
     // Duplicate Entry Detection:
-    // When date (same calendar day), amount, and details match an existing transaction in the active cashbook
+    // When date (same IST calendar day), amount, and details match an existing transaction in the active cashbook
     if (!bypassDuplicateCheck && activeBook) {
       const isEdit = !!editingTransaction;
       const cleanDesc = description.trim().toLowerCase();
-      const targetY = dateObj.getFullYear();
-      const targetM = dateObj.getMonth();
-      const targetD = dateObj.getDate();
+      const targetDateKey = getISTDateKey(dateObj);
 
       const matchingEntry = (activeBook.transactions || []).find(t => {
         // Exclude self if editing
@@ -5601,13 +5486,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         const descMatches = (t.description || '').trim().toLowerCase() === cleanDesc;
         if (!descMatches) return false;
 
-        // Date matching (same calendar day: YYYY-MM-DD)
+        // Date matching (same IST calendar day: YYYY-MM-DD)
         const tDate = t.date instanceof Date ? t.date : new Date(t.date);
         if (isNaN(tDate.getTime())) return false;
-        const isSameDay = tDate.getFullYear() === targetY && 
-                          tDate.getMonth() === targetM && 
-                          tDate.getDate() === targetD;
-        return isSameDay;
+        return getISTDateKey(tDate) === targetDateKey;
       });
 
       if (matchingEntry) {
@@ -5752,8 +5634,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
               const isPdfPage = pdfExtractedFilesRef.current.has(file);
               let processedFile: File;
               if (isImage && !isPdfPage) {
-                const compressedBlob = await compressImage(file);
-                processedFile = new File([compressedBlob], file.name || `attachment_${i}.jpg`, { type: 'image/jpeg' });
+                const prepared = await compressImage(file);
+                processedFile = prepared === file
+                  ? file
+                  : new File([prepared], file.name || `attachment_${i}.jpg`, { type: prepared.type || file.type || 'image/jpeg' });
               } else {
                 processedFile = file;
               }
@@ -5957,8 +5841,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
               const isPdfPage = pdfExtractedFilesRef.current.has(file);
               let processedFile: File;
               if (isImage && !isPdfPage) {
-                const compressedBlob = await compressImage(file);
-                processedFile = new File([compressedBlob], file.name || `receipt_${i}.jpg`, { type: 'image/jpeg' });
+                const prepared = await compressImage(file);
+                processedFile = prepared === file
+                  ? file
+                  : new File([prepared], file.name || `receipt_${i}.jpg`, { type: prepared.type || file.type || 'image/jpeg' });
               } else {
                 processedFile = file;
               }
@@ -7047,18 +6933,25 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         if (!val) return null;
         if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
         if (typeof val === 'number') {
-          const d = new Date(Math.round((val - 25569) * 86400 * 1000));
+          // Excel serial date stores wall-clock time without timezone; interpret as IST
+          const d = new Date(Math.round((val - 25569) * 86400 * 1000) - IST_OFFSET_MS);
           return isNaN(d.getTime()) ? null : d;
         }
         if (typeof val === 'string') {
           const trimmed = val.trim();
-          const d = new Date(trimmed);
-          if (!isNaN(d.getTime())) return d;
+          if (!trimmed) return null;
 
-          const dmy = trimmed.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(AM|PM)?)?$/i);
+          // 1. Explicit ISO timestamp with timezone (Z or +/-HH:MM)
+          if (/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+            const d = new Date(trimmed);
+            if (!isNaN(d.getTime())) return d;
+          }
+
+          // 2. DD/MM/YYYY or DD-MM-YYYY (with optional time & AM/PM) — check BEFORE Date() to avoid US MM/DD flip
+          const dmy = trimmed.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})(?:[\s,T]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(AM|PM)?)?$/i);
           if (dmy) {
             const day = parseInt(dmy[1], 10);
-            const month = parseInt(dmy[2], 10) - 1;
+            const month1Based = parseInt(dmy[2], 10);
             const year = parseInt(dmy[3], 10);
             let hours = dmy[4] ? parseInt(dmy[4], 10) : 0;
             const mins = dmy[5] ? parseInt(dmy[5], 10) : 0;
@@ -7066,9 +6959,29 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
             const ampm = dmy[7]?.toUpperCase();
             if (ampm === 'PM' && hours < 12) hours += 12;
             if (ampm === 'AM' && hours === 12) hours = 0;
-            const res = new Date(year, month, day, hours, mins, secs);
+            const res = createISTDate(year, month1Based, day, hours, mins, secs);
             if (!isNaN(res.getTime())) return res;
           }
+
+          // 3. YYYY-MM-DD (with optional time) without timezone -> interpret as IST
+          const ymd = trimmed.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})(?:[\s,T]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(AM|PM)?)?$/i);
+          if (ymd) {
+            const year = parseInt(ymd[1], 10);
+            const month1Based = parseInt(ymd[2], 10);
+            const day = parseInt(ymd[3], 10);
+            let hours = ymd[4] ? parseInt(ymd[4], 10) : 0;
+            const mins = ymd[5] ? parseInt(ymd[5], 10) : 0;
+            const secs = ymd[6] ? parseInt(ymd[6], 10) : 0;
+            const ampm = ymd[7]?.toUpperCase();
+            if (ampm === 'PM' && hours < 12) hours += 12;
+            if (ampm === 'AM' && hours === 12) hours = 0;
+            const res = createISTDate(year, month1Based, day, hours, mins, secs);
+            if (!isNaN(res.getTime())) return res;
+          }
+
+          // 4. Fallback for text month strings like "26 Nov 2026"
+          const d = new Date(trimmed);
+          if (!isNaN(d.getTime())) return d;
         }
         return null;
       };
@@ -7655,8 +7568,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           let processedFile: File;
 
           if (isImage) {
-            const compressedBlob = await compressImage(file);
-            processedFile = new File([compressedBlob], file.name || 'compressed.jpg', { type: file.type || 'image/jpeg' });
+            const prepared = await compressImage(file);
+            processedFile = prepared === file
+              ? file
+              : new File([prepared], file.name || 'attachment.jpg', { type: prepared.type || file.type || 'image/jpeg' });
           } else {
             processedFile = file;
           }
@@ -7787,8 +7702,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           let processedFile: File;
 
           if (isImage) {
-            const compressedBlob = await compressImage(file);
-            processedFile = new File([compressedBlob], file.name || 'compressed.jpg', { type: file.type || 'image/jpeg' });
+            const prepared = await compressImage(file);
+            processedFile = prepared === file
+              ? file
+              : new File([prepared], file.name || 'attachment.jpg', { type: prepared.type || file.type || 'image/jpeg' });
           } else {
             processedFile = file;
           }
@@ -7976,11 +7893,16 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
 
     const amountNum = parseFloat(aiAmount) || 0;
     
-    // Parse the date (which is in DD-MM-YYYY format)
+    // Parse the date (which is in DD-MM-YYYY format) explicitly in IST
     const parts = aiDate.split('-');
     let dateObj = new Date();
     if (parts.length === 3) {
-      dateObj = new Date(parseInt(parts[2]), parseInt(parts[1]) - 1, parseInt(parts[0]));
+      const p0 = parseInt(parts[0], 10);
+      const p1 = parseInt(parts[1], 10);
+      const p2 = parseInt(parts[2], 10);
+      if (!isNaN(p0) && !isNaN(p1) && !isNaN(p2)) {
+        dateObj = p0 > 1900 ? createISTDate(p0, p1, p2) : createISTDate(p2, p1, p0);
+      }
     }
 
     const tempId = safeUUID();
@@ -9092,7 +9014,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                   <div className="space-y-4">
                 {/* Mobile Transaction List (Card Based) */}
                  <div ref={mobileContainerRef} className="lg:hidden space-y-3">
-                  {(isEntriesLoading || (activeBookId !== null && (!entriesCache.has(activeBookId) || !lastFetchTimeCache.has(activeBookId)))) && filteredTransactions.length === 0 ? (
+                  {(isEntriesLoading || (activeBookId !== null && !entriesCache.has(activeBookId))) && filteredTransactions.length === 0 ? (
                     <div className="flex flex-col items-center justify-center py-20 text-center space-y-4">
                       <div className="relative flex items-center justify-center">
                         <div className="w-12 h-12 rounded-full border-2 border-indigo-500/20 animate-ping absolute" />
@@ -9294,7 +9216,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                             "divide-y transition-colors duration-300",
                             theme === 'dark' ? "divide-slate-800" : "divide-slate-50"
                           )}
-                        >{(isEntriesLoading || (activeBookId !== null && (!entriesCache.has(activeBookId) || !lastFetchTimeCache.has(activeBookId)))) && filteredTransactions.length === 0 ? (
+                        >{(isEntriesLoading || (activeBookId !== null && !entriesCache.has(activeBookId))) && filteredTransactions.length === 0 ? (
                             <tr>
                               <td colSpan={9} className="px-6 py-20">
                                 <div className="flex flex-col items-center justify-center py-12 text-center space-y-4">
@@ -11840,7 +11762,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                   <input
                     type="text"
                     disabled
-                    value={new Date().toLocaleDateString()}
+                    value={safeFormatDate(new Date())}
                     className={cn(
                       "w-full px-4 py-3 rounded-xl border outline-none cursor-not-allowed",
                       theme === 'dark' ? "bg-slate-800/50 border-slate-800 text-slate-500" : "bg-slate-100 border-slate-200 text-slate-400"
@@ -12707,7 +12629,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                         type="button"
                         data-tour="form-merge-btn"
                         disabled={selectedImages.length < 2}
-                        onClick={() => setImageLayout('merge')}
+                        onClick={() => {
+                          setImageLayout('merge');
+                          setImageLayoutConfirmed(true);
+                        }}
                         className={cn(
                           "flex-1 py-2 rounded-lg font-bold transition-all text-[10px] flex items-center justify-center gap-2",
                           selectedImages.length < 2
@@ -13196,30 +13121,23 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
               </div>
             </div>
 
-            {/* Main Preview Area */}
+            {/* Main Preview Area — instant zero-wait switching */}
             <div className="flex-1 relative w-full h-full flex items-center justify-center overflow-hidden p-2">
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={previewIndex}
-                  initial={{ opacity: 0, scale: 0.9 }}
-                  animate={{ 
-                    opacity: 1, 
-                    scale: previewZoom,
-                    rotate: previewRotation
-                  }}
-                  exit={{ opacity: 0, scale: 0.9 }}
-                  transition={{ type: "spring", damping: 25, stiffness: 200 }}
-                  className="relative w-full h-full max-w-full max-h-full p-2 sm:p-4 flex items-center justify-center m-auto"
-                >
-                  <OptimizedImage 
-                    src={previewImages[previewIndex]} 
-                    alt="preview" 
-                    type="fullscreen"
-                    className="max-w-full max-h-[80vh] object-contain shadow-2xl rounded-lg"
-                    referrerPolicy="no-referrer"
-                  />
-                </motion.div>
-              </AnimatePresence>
+              <div
+                key={previewIndex}
+                style={{
+                  transform: `scale(${previewZoom}) rotate(${previewRotation}deg)`
+                }}
+                className="relative w-full h-full max-w-full max-h-full p-2 sm:p-4 flex items-center justify-center m-auto transition-transform duration-150 ease-out"
+              >
+                <OptimizedImage 
+                  src={previewImages[previewIndex]} 
+                  alt="preview" 
+                  type="fullscreen"
+                  className="max-w-full max-h-[80vh] object-contain shadow-2xl rounded-lg"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
 
               {/* Navigation Arrows */}
               {previewImages.length > 1 && (
@@ -14490,7 +14408,7 @@ Open TrackBook → Import Shared Entries`)}`}
                             <td className="px-3.5 py-2 text-slate-400 font-mono text-[10px]">{idx + 1}</td>
                             <td className="px-3.5 py-2 font-mono text-[11px] whitespace-nowrap text-slate-600 dark:text-slate-300">
                               {row.date instanceof Date && !isNaN(row.date.getTime())
-                                ? row.date.toLocaleString('en-IN', {
+                                ? formatISTDateTime(row.date, {
                                     day: '2-digit',
                                     month: '2-digit',
                                     year: 'numeric',

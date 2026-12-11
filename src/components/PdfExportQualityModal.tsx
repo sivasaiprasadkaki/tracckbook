@@ -100,13 +100,16 @@ export function PdfExportQualityModal({
       const offline = typeof navigator !== 'undefined' ? !navigator.onLine : false;
       setIsOffline(offline);
       setShowOfflineModalWarning(false);
+      if (!offline && transactions && transactions.length > 0) {
+        backgroundExportManager.prefetchReceiptImages(transactions);
+      }
     } else {
       if (blobUrl) {
         try { URL.revokeObjectURL(blobUrl); } catch (_) {}
         setBlobUrl(null);
       }
     }
-  }, [isOpen]);
+  }, [isOpen, transactions]);
 
   // Subscribe to backgroundExportManager task updates
   useEffect(() => {

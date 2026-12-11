@@ -1,3 +1,5 @@
+import { createISTDate, formatISTDate, getISTDateParts } from './dateTime';
+
 export type TimePeriodFilter = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom' | 'all';
 
 export interface AnalyticsTransaction {
@@ -75,26 +77,26 @@ export function getDateRangeForPeriod(
   customEnd?: string,
   nowRef: Date = new Date()
 ): { start: Date | null; end: Date | null } {
-  const now = new Date(nowRef);
-  const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+  const nowParts = getISTDateParts(nowRef);
+  const endOfToday = createISTDate(nowParts.year, nowParts.month, nowParts.day, 23, 59, 59, 999);
 
   if (period === 'all') {
     return { start: null, end: null };
   }
   if (period === 'daily') {
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const startOfToday = createISTDate(nowParts.year, nowParts.month, nowParts.day, 0, 0, 0, 0);
     return { start: startOfToday, end: endOfToday };
   }
   if (period === 'weekly') {
-    const startOfWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6, 0, 0, 0, 0);
+    const startOfWeek = createISTDate(nowParts.year, nowParts.month, nowParts.day - 6, 0, 0, 0, 0);
     return { start: startOfWeek, end: endOfToday };
   }
   if (period === 'monthly') {
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+    const startOfMonth = createISTDate(nowParts.year, nowParts.month, 1, 0, 0, 0, 0);
     return { start: startOfMonth, end: endOfToday };
   }
   if (period === 'yearly') {
-    const startOfYear = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
+    const startOfYear = createISTDate(nowParts.year, 1, 1, 0, 0, 0, 0);
     return { start: startOfYear, end: endOfToday };
   }
 
@@ -104,13 +106,13 @@ export function getDateRangeForPeriod(
   if (customStart) {
     const [y, m, d] = customStart.split('-').map(Number);
     if (!isNaN(y) && !isNaN(m) && !isNaN(d)) {
-      start = new Date(y, m - 1, d, 0, 0, 0, 0);
+      start = createISTDate(y, m, d, 0, 0, 0, 0);
     }
   }
   if (customEnd) {
     const [y, m, d] = customEnd.split('-').map(Number);
     if (!isNaN(y) && !isNaN(m) && !isNaN(d)) {
-      end = new Date(y, m - 1, d, 23, 59, 59, 999);
+      end = createISTDate(y, m, d, 23, 59, 59, 999);
     }
   }
   return { start, end };
@@ -220,25 +222,24 @@ export function buildCashFlowSeries(
 
   for (const tx of transactions) {
     const d = toValidDate(tx.date);
+    const p = getISTDateParts(d);
     let sortKey: string;
     let label: string;
 
     if (useHourly) {
-      const hour = d.getHours();
+      const hour = p.hours;
       const padH = String(hour).padStart(2, '0');
-      sortKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}T${padH}`;
+      sortKey = `${p.dateKey}T${padH}`;
       const suffix = hour >= 12 ? 'PM' : 'AM';
       const displayH = hour % 12 === 0 ? 12 : hour % 12;
       label = `${displayH} ${suffix}`;
     } else if (useMonthly) {
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      sortKey = `${d.getFullYear()}-${m}`;
-      label = d.toLocaleDateString('en-IN', { month: 'short', year: '2-digit' });
+      const m = String(p.month).padStart(2, '0');
+      sortKey = `${p.year}-${m}`;
+      label = formatISTDate(d, { month: 'short', year: '2-digit' });
     } else {
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      sortKey = `${d.getFullYear()}-${m}-${day}`;
-      label = d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+      sortKey = p.dateKey;
+      label = formatISTDate(d, { day: '2-digit', month: 'short' });
     }
 
     const bucket = buckets.get(sortKey) || { label, sortKey, cashIn: 0, cashOut: 0 };
@@ -273,9 +274,10 @@ export function buildMonthlyIncomeExpenseSeries(
   const buckets = new Map<string, MonthlyBarPoint>();
   for (const tx of transactions) {
     const d = toValidDate(tx.date);
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const sortKey = `${d.getFullYear()}-${m}`;
-    const monthLabel = d.toLocaleDateString('en-IN', { month: 'short', year: '2-digit' });
+    const p = getISTDateParts(d);
+    const m = String(p.month).padStart(2, '0');
+    const sortKey = `${p.year}-${m}`;
+    const monthLabel = formatISTDate(d, { month: 'short', year: '2-digit' });
 
     const existing = buckets.get(sortKey) || {
       month: monthLabel,

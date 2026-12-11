@@ -725,7 +725,7 @@ export default function AdminPortal() {
                             <span className="absolute left-1 opacity-0 group-hover:opacity-100 text-[8px] text-indigo-500 dark:text-indigo-400 transition-opacity font-bold">●</span>
                           </td>
                           <td className="py-3 px-3 text-slate-500 dark:text-zinc-400">
-                            {new Date(row.date).toLocaleDateString()}
+                            {new Date(row.date).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })}
                           </td>
                           <td className="py-3 px-3">
                             <span className={cn(

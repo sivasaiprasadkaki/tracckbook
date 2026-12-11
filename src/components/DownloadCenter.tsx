@@ -699,7 +699,7 @@ export default function DownloadCenter({ theme, isOpen, setIsOpen }: DownloadCen
                                     <Calendar size={10} /> Created
                                   </p>
                                   <p className={cn("font-semibold", isDark ? "text-slate-200" : "text-slate-900")}>
-                                    {new Date(task.createdAt).toLocaleString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', day: '2-digit', month: 'short' })}
+                                    {new Date(task.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', day: '2-digit', month: 'short' })}
                                   </p>
                                 </div>
                                 <div className="space-y-1">

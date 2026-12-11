@@ -122,19 +122,66 @@ export async function uploadToCloudinary(
 }
 
 /**
- * Optimizes Cloudinary delivery URLs for ultra-low bandwidth usage
- * Also proxies any non-Cloudinary images through Cloudinary Fetch to protect Supabase egress
+ * Returns true ONLY if a URL path segment is a Cloudinary transformation block
+ * (e.g. "f_auto,q_auto,w_300" or "f_jpg,q_84,w_1200,c_limit"), and NEVER matches
+ * version segments (v123456), folder names, or filenames.
+ */
+function stripExistingTransformSegments(segments: string[]): string[] {
+  const result: string[] = [];
+  let passedTransformZone = false;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg) continue;
+    // Never strip the final segment (always the filename/public_id)
+    if (i === segments.length - 1) {
+      result.push(seg);
+      continue;
+    }
+    // Once we encounter version (v12345) or folder name, everything after is public_id path
+    if (/^v\d+$/.test(seg) || seg === 'trackbook') {
+      passedTransformZone = true;
+    }
+    if (!passedTransformZone) {
+      const tokens = seg.split(',');
+      const isTransformBlock =
+        tokens.length > 0 &&
+        tokens.every(t => /^(w|h|q|f|c|a|dpr|fl|e|r)_[a-zA-Z0-9:.]+$/.test(t));
+      if (isTransformBlock) {
+        continue;
+      }
+      passedTransformZone = true;
+    }
+    result.push(seg);
+  }
+  return result;
+}
+
+/**
+ * Returns crisp thumbnails for 'preview' and 100% original untouched quality for 'fullscreen'
  */
 export function getOptimizedCloudinaryUrl(url: string, type: 'preview' | 'fullscreen'): string {
   if (!url || typeof url !== 'string') return '';
   const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || 'dd2kcpetc';
-  const transformation = type === 'preview' ? 'f_auto,q_auto,w_300' : 'f_auto,q_auto,w_1200';
+
+  if (url.startsWith('data:') || url.startsWith('blob:')) {
+    return url;
+  }
+
+  // Fullscreen attachment preview: ALWAYS return the original full-quality image without compression or resizing
+  if (type === 'fullscreen') {
+    if (url.includes('cloudinary.com') && url.includes('/image/upload/')) {
+      const parts = url.split('/image/upload/');
+      const remaining = parts[1];
+      if (!remaining) return url;
+      const cleanSegments = stripExistingTransformSegments(remaining.split('/'));
+      return `${parts[0]}/image/upload/${cleanSegments.join('/')}`;
+    }
+    return url;
+  }
+
+  const transformation = 'f_auto,q_auto:good,w_400,c_limit';
 
   if (!url.includes('cloudinary.com')) {
-    if (url.startsWith('data:') || url.startsWith('blob:')) {
-      return url;
-    }
-    // Egress protection: proxy non-Cloudinary images through Cloudinary image/fetch API
     return `https://res.cloudinary.com/${cloudName}/image/fetch/${transformation}/${encodeURIComponent(url)}`;
   }
 
@@ -144,9 +191,7 @@ export function getOptimizedCloudinaryUrl(url: string, type: 'preview' | 'fullsc
     if (!remaining) return url;
     
     const folderAndFile = remaining.split('/');
-    const cleanSegments = folderAndFile.filter(s => {
-      return !(s.includes('w_') || s.includes('q_') || s.includes('f_') || s.includes('c_') || s.includes('h_') || s.includes('dpr_'));
-    });
+    const cleanSegments = stripExistingTransformSegments(folderAndFile);
     
     return `${parts[0]}/image/upload/${transformation}/${cleanSegments.join('/')}`;
   }
@@ -155,8 +200,7 @@ export function getOptimizedCloudinaryUrl(url: string, type: 'preview' | 'fullsc
 }
 
 /**
- * Pre-generate lightweight export URLs by stripping transformations and applying lightweight export-specific transforms
- * Also proxies any non-Cloudinary images through Cloudinary Fetch
+ * Pre-generate export URLs: compressed mode uses compact CDN delivery; original mode preserves crisp original clarity
  */
 export function getExportOptimizedCloudinaryUrl(url: string, isCompressed: boolean, isHuge: boolean): string {
   if (!url || typeof url !== 'string') return '';
@@ -165,13 +209,13 @@ export function getExportOptimizedCloudinaryUrl(url: string, isCompressed: boole
   let transformation = '';
   if (isCompressed) {
     if (isHuge) {
-      transformation = 'f_jpg,q_35,w_800';
+      transformation = 'f_jpg,q_42,w_750,c_limit';
     } else {
-      transformation = 'f_jpg,q_40,w_900';
+      transformation = 'f_jpg,q_50,w_850,c_limit';
     }
   } else {
-    // Original quality mode preservation
-    transformation = 'f_jpg,q_82';
+    // Original quality mode: preserve full receipt clarity without downscaling typical screenshots/photos
+    transformation = 'f_jpg,q_95,w_2400,c_limit';
   }
 
   if (!url.includes('cloudinary.com')) {
@@ -189,17 +233,7 @@ export function getExportOptimizedCloudinaryUrl(url: string, isCompressed: boole
   if (!remaining) return url;
   
   const folderAndFile = remaining.split('/');
-  const cleanSegments = folderAndFile.filter(s => {
-    return !(
-      s.includes('w_') || 
-      s.includes('q_') || 
-      s.includes('f_') || 
-      s.includes('c_') || 
-      s.includes('h_') || 
-      s.includes('dpr_') || 
-      s.includes('auto')
-    );
-  });
+  const cleanSegments = stripExistingTransformSegments(folderAndFile);
   
   return `${parts[0]}${splitter}${transformation}/${cleanSegments.join('/')}`;
 }

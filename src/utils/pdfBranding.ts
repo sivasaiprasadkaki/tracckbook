@@ -57,8 +57,8 @@ export function addPdfBrandingFooter(doc: jsPDF, pageNum: number, totalPages: nu
     doc.text(`Report: ${cleanTitle}`, 15, pageHeight - 5);
   }
   
-  // Right side: Current date
-  const dateStr = new Date().toLocaleDateString('en-IN');
+  // Right side: Current date (canonical IST)
+  const dateStr = new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' });
   doc.text(dateStr, pageWidth - 15, pageHeight - 5, { align: 'right' });
 
   // Restore original font and color settings
