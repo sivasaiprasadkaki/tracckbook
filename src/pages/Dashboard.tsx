@@ -2811,7 +2811,49 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     progress?: number;
   }>>({});
   const imageFilesRef = useRef<Record<string, File>>({});
+  const preUploadedCloudUrlsRef = useRef<Record<string, string>>({});
+  const preUploadPromisesRef = useRef<Record<string, Promise<string | null>>>({});
+  const preUploadProgressRef = useRef<Record<string, number>>({});
+  const preUploadListenersRef = useRef<Record<string, (pct: number) => void>>({});
   const pdfExtractedFilesRef = useRef<WeakSet<File>>(new WeakSet());
+
+  // Immediately pre-upload selected/dropped original images in the background (2-slot queue)
+  // so clicking Save completes almost instantaneously even with multiple large photos.
+  const startEagerPreUpload = (blobUrl: string, file: File, isPdfPage: boolean = false) => {
+    if (!session || preUploadedCloudUrlsRef.current[blobUrl] || preUploadPromisesRef.current[blobUrl]) {
+      return;
+    }
+    preUploadProgressRef.current[blobUrl] = 0;
+    const promise = (async (): Promise<string | null> => {
+      try {
+        const folder = await getUserCloudinaryFolder(session.user);
+        const isImage = Boolean(file.type && file.type.startsWith('image/'));
+        let processedFile: File = file;
+        if (isImage && !isPdfPage) {
+          const prepared = await compressImage(file);
+          processedFile = prepared === file
+            ? file
+            : new File([prepared], file.name || 'attachment.jpg', { type: prepared.type || file.type || 'image/jpeg' });
+        }
+        const cloudUrl = await uploadToCloudinary(processedFile, folder, (pct) => {
+          preUploadProgressRef.current[blobUrl] = pct;
+          const listener = preUploadListenersRef.current[blobUrl];
+          if (listener) listener(pct);
+        });
+        preUploadedCloudUrlsRef.current[blobUrl] = cloudUrl;
+        preUploadProgressRef.current[blobUrl] = 100;
+        const listener = preUploadListenersRef.current[blobUrl];
+        if (listener) listener(100);
+        return cloudUrl;
+      } catch (err) {
+        console.warn('[PreUpload] Background pre-upload deferred to save time:', err);
+        return null;
+      } finally {
+        delete preUploadPromisesRef.current[blobUrl];
+      }
+    })();
+    preUploadPromisesRef.current[blobUrl] = promise;
+  };
   const longPressTimer = useRef<NodeJS.Timeout | null>(null);
   const bookLongPressTimer = useRef<NodeJS.Timeout | null>(null);
   
@@ -5658,21 +5700,47 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           }));
 
           const blobPcts: Record<string, number> = {};
+          const updateEditProgress = () => {
+            const totalPct = Object.values(blobPcts).reduce((a, b) => a + b, 0);
+            const overallPct = Math.round(totalPct / Math.max(1, compressedFiles.length));
+            const mapped = Math.round(40 + (overallPct * 0.5));
+            setTxProgressModal(p => ({
+              ...p,
+              progress: Math.min(90, Math.max(40, mapped)),
+              currentStepMessage: `Uploading attachment... (${overallPct}%)`
+            }));
+          };
+
           const uploadPromises = compressedFiles.map(async (item) => {
-            blobPcts[item.blobUrl] = 0;
+            blobPcts[item.blobUrl] = preUploadedCloudUrlsRef.current[item.blobUrl]
+              ? 100
+              : (preUploadProgressRef.current[item.blobUrl] || 0);
+            updateEditProgress();
 
             try {
-              const cloudUrl = await uploadToCloudinary(item.file, cloudinaryFolder, (uploadPct) => {
-                blobPcts[item.blobUrl] = uploadPct;
-                const totalPct = Object.values(blobPcts).reduce((a, b) => a + b, 0);
-                const overallPct = Math.round(totalPct / compressedFiles.length);
-                const mapped = Math.round(40 + (overallPct * 0.5));
-                setTxProgressModal(p => ({
-                  ...p,
-                  progress: Math.min(90, Math.max(40, mapped)),
-                  currentStepMessage: `Uploading attachment... (${overallPct}%)`
-                }));
-              });
+              let cloudUrl = preUploadedCloudUrlsRef.current[item.blobUrl] || '';
+              if (!cloudUrl && preUploadPromisesRef.current[item.blobUrl]) {
+                preUploadListenersRef.current[item.blobUrl] = (pct) => {
+                  blobPcts[item.blobUrl] = pct;
+                  updateEditProgress();
+                };
+                const preResult = await preUploadPromisesRef.current[item.blobUrl];
+                delete preUploadListenersRef.current[item.blobUrl];
+                if (preResult) {
+                  cloudUrl = preResult;
+                }
+              }
+
+              if (!cloudUrl) {
+                cloudUrl = await uploadToCloudinary(item.file, cloudinaryFolder, (uploadPct) => {
+                  blobPcts[item.blobUrl] = uploadPct;
+                  updateEditProgress();
+                });
+                preUploadedCloudUrlsRef.current[item.blobUrl] = cloudUrl;
+              }
+
+              blobPcts[item.blobUrl] = 100;
+              updateEditProgress();
 
               // Mark success immediately and keep blob URL valid for instant preview!
               setUploadStatuses(prev => ({
@@ -5693,6 +5761,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
 
               return { blobUrl: item.blobUrl, cloudUrl, isSuccess: true };
             } catch (err: any) {
+              delete preUploadListenersRef.current[item.blobUrl];
               console.warn('[EditAttachment] Notice: Cloud upload timed out or failed, falling back to local preview:', err.message);
               setUploadStatuses(prev => ({
                 ...prev,
@@ -5865,21 +5934,47 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           }));
 
           const blobPcts: Record<string, number> = {};
+          const updateCreateProgress = () => {
+            const totalPct = Object.values(blobPcts).reduce((a, b) => a + b, 0);
+            const overallPct = Math.round(totalPct / Math.max(1, compressedFiles.length));
+            const mapped = Math.round(40 + (overallPct * 0.5));
+            setTxProgressModal(p => ({
+              ...p,
+              progress: Math.min(90, Math.max(40, mapped)),
+              currentStepMessage: `Uploading attachment... (${overallPct}%)`
+            }));
+          };
+
           const uploadPromises = compressedFiles.map(async (item) => {
-            blobPcts[item.blobUrl] = 0;
+            blobPcts[item.blobUrl] = preUploadedCloudUrlsRef.current[item.blobUrl]
+              ? 100
+              : (preUploadProgressRef.current[item.blobUrl] || 0);
+            updateCreateProgress();
 
             try {
-              const cloudUrl = await uploadToCloudinary(item.file, cloudinaryFolder, (uploadPct) => {
-                blobPcts[item.blobUrl] = uploadPct;
-                const totalPct = Object.values(blobPcts).reduce((a, b) => a + b, 0);
-                const overallPct = Math.round(totalPct / compressedFiles.length);
-                const mapped = Math.round(40 + (overallPct * 0.5));
-                setTxProgressModal(p => ({
-                  ...p,
-                  progress: Math.min(90, Math.max(40, mapped)),
-                  currentStepMessage: `Uploading attachment... (${overallPct}%)`
-                }));
-              });
+              let cloudUrl = preUploadedCloudUrlsRef.current[item.blobUrl] || '';
+              if (!cloudUrl && preUploadPromisesRef.current[item.blobUrl]) {
+                preUploadListenersRef.current[item.blobUrl] = (pct) => {
+                  blobPcts[item.blobUrl] = pct;
+                  updateCreateProgress();
+                };
+                const preResult = await preUploadPromisesRef.current[item.blobUrl];
+                delete preUploadListenersRef.current[item.blobUrl];
+                if (preResult) {
+                  cloudUrl = preResult;
+                }
+              }
+
+              if (!cloudUrl) {
+                cloudUrl = await uploadToCloudinary(item.file, cloudinaryFolder, (uploadPct) => {
+                  blobPcts[item.blobUrl] = uploadPct;
+                  updateCreateProgress();
+                });
+                preUploadedCloudUrlsRef.current[item.blobUrl] = cloudUrl;
+              }
+
+              blobPcts[item.blobUrl] = 100;
+              updateCreateProgress();
 
               // Mark success immediately and keep blob URL valid for instant preview!
               setUploadStatuses(prev => ({
@@ -5889,6 +5984,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
 
               return { blobUrl: item.blobUrl, cloudUrl, fileName: item.name, isSuccess: true };
             } catch (err: any) {
+              delete preUploadListenersRef.current[item.blobUrl];
               console.warn('[CreateAttachment] Notice: Cloud upload timed out or failed, falling back to local preview:', err.message);
               setUploadStatuses(prev => ({
                 ...prev,
@@ -5978,7 +6074,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           mode: finalMode,
           date: dateObj,
           images: finalImages,
-          imageLayout: imageLayout,
+          imageLayout: effectiveImageLayout,
           source: 'Manual'
         };
 
@@ -5993,7 +6089,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           category: finalCategory || 'General',
           mode: finalMode,
           date: dateObj,
-          image_layout: imageLayout,
+          image_layout: effectiveImageLayout,
           images: finalImages
         } : t));
 
@@ -6848,19 +6944,23 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     }
 
     if (imageFiles.length > 0) {
-      setSelectedImages(prev => {
-        const newImages: string[] = [...prev];
-        const availableSlots = Math.max(0, 6 - newImages.length);
-        const filesToAdd = imageFiles.slice(0, availableSlots);
-
-        filesToAdd.forEach(file => {
-          const blobUrl = URL.createObjectURL(file);
-          imageFilesRef.current[blobUrl] = file;
-          newImages.push(blobUrl);
-        });
-
-        return newImages;
+      const availableSlots = Math.max(0, 6 - selectedImages.length);
+      const filesToAdd = imageFiles.slice(0, availableSlots);
+      const addedEntries = filesToAdd.map(file => {
+        const blobUrl = URL.createObjectURL(file);
+        imageFilesRef.current[blobUrl] = file;
+        return { blobUrl, file };
       });
+
+      if (addedEntries.length > 0) {
+        setSelectedImages(prev => {
+          const remainingSlots = Math.max(0, 6 - prev.length);
+          const blobsToAppend = addedEntries.slice(0, remainingSlots).map(e => e.blobUrl);
+          return [...prev, ...blobsToAppend];
+        });
+        // Kick off background pre-upload immediately while user fills out the form
+        addedEntries.forEach(({ blobUrl, file }) => startEagerPreUpload(blobUrl, file, false));
+      }
       setImageLayoutConfirmed(false);
       setShowFlyingAttachmentAnim(true);
       setTimeout(() => setShowFlyingAttachmentAnim(false), 1100);
@@ -14569,6 +14669,7 @@ Open TrackBook → Import Shared Entries`)}`}
                 const blobUrl = URL.createObjectURL(file);
                 imageFilesRef.current[blobUrl] = file;
                 newImages.push(blobUrl);
+                startEagerPreUpload(blobUrl, file, true);
               });
               setSelectedImages(newImages);
               setIsPdfSelectorOpen(false);

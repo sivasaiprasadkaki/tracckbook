@@ -21,21 +21,38 @@ export async function getUserCloudinaryFolder(user?: { email?: string | null; id
   throw new Error("No authenticated user found for Cloudinary folder generation.");
 }
 
-export async function uploadToCloudinary(
-  fileDataUriOrFile: string | File, 
-  folder?: string,
+// Limit simultaneous Cloudinary uploads to 2 so multiple large original-quality images
+// get full uplink throughput instead of saturating the connection and timing out together.
+const MAX_CONCURRENT_UPLOADS = 2;
+let activeUploadCount = 0;
+const uploadWaitQueue: Array<() => void> = [];
+
+function acquireUploadSlot(): Promise<void> {
+  if (activeUploadCount < MAX_CONCURRENT_UPLOADS) {
+    activeUploadCount++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    uploadWaitQueue.push(() => {
+      activeUploadCount++;
+      resolve();
+    });
+  });
+}
+
+function releaseUploadSlot(): void {
+  activeUploadCount = Math.max(0, activeUploadCount - 1);
+  const next = uploadWaitQueue.shift();
+  if (next) next();
+}
+
+function performSingleCloudinaryUpload(
+  fileDataUriOrFile: string | File,
+  folder: string | undefined,
+  cloudName: string,
+  uploadPreset: string,
   onProgress?: (percent: number) => void
 ): Promise<string> {
-  const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || 'dd2kcpetc';
-  const uploadPreset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || 'trackbook_preset';
-
-  console.log(`[Cloudinary] Beginning upload process configured for:`, {
-    cloudName,
-    uploadPreset,
-    isString: typeof fileDataUriOrFile === 'string',
-    folder,
-  });
-
   const formData = new FormData();
   formData.append('file', fileDataUriOrFile);
   formData.append('upload_preset', uploadPreset);
@@ -44,20 +61,18 @@ export async function uploadToCloudinary(
   }
 
   const url = `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`;
-  console.log(`[Cloudinary] Posting request to: ${url}`);
 
-  // Use XMLHttpRequest when available to get real-time upload progress events
   if (typeof XMLHttpRequest !== 'undefined') {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', url);
-      // Generous timeout for processing large files or slower connections (60s)
-      xhr.timeout = 60000;
+      // 120s per active file upload (timeout starts ONLY after entering an active upload slot)
+      xhr.timeout = 120000;
 
       if (xhr.upload && onProgress) {
         xhr.upload.onprogress = (event) => {
           if (event.lengthComputable && event.total > 0) {
-            const percent = Math.round((event.loaded / event.total) * 100);
+            const percent = Math.min(99, Math.round((event.loaded / event.total) * 100));
             onProgress(percent);
           }
         };
@@ -69,7 +84,6 @@ export async function uploadToCloudinary(
             const data = JSON.parse(xhr.responseText);
             if (data.secure_url) {
               if (onProgress) onProgress(100);
-              console.log('[Cloudinary] Successfully uploaded image:', data.secure_url);
               resolve(data.secure_url);
             } else {
               reject(new Error('Cloudinary response did not contain a valid secure_url field'));
@@ -78,47 +92,104 @@ export async function uploadToCloudinary(
             reject(new Error('Failed to parse Cloudinary response: ' + e.message));
           }
         } else {
-          console.error(`[Cloudinary] API Error Response [${xhr.status}]:`, xhr.responseText);
-          reject(new Error(`Cloudinary upload failed with status ${xhr.status}: ${xhr.responseText}`));
+          const err: any = new Error(`Cloudinary upload failed with status ${xhr.status}: ${xhr.responseText}`);
+          err.status = xhr.status;
+          reject(err);
         }
       };
 
       xhr.onerror = () => {
-        reject(new Error('Network error during upload to TrackBook Cloud. Please check your connection.'));
+        const err: any = new Error('Network error during upload to TrackBook Cloud. Please check your connection.');
+        err.isNetworkError = true;
+        reject(err);
       };
 
       xhr.ontimeout = () => {
-        reject(new Error('Upload to TrackBook Cloud timed out. Please try again.'));
+        const err: any = new Error('Upload to TrackBook Cloud timed out. Please try again.');
+        err.isTimeout = true;
+        reject(err);
       };
 
       xhr.send(formData);
     });
   }
 
-  // Fallback to fetch if XMLHttpRequest is unavailable
-  try {
-    const response = await fetch(url, {
-      method: 'POST',
-      body: formData,
-    });
-
+  return fetch(url, {
+    method: 'POST',
+    body: formData,
+  }).then(async (response) => {
     if (!response.ok) {
       const errorText = await response.text();
-      console.error(`[Cloudinary] API Error Response [${response.status}]:`, errorText);
-      throw new Error(`Cloudinary upload failed with status ${response.status}: ${errorText}`);
+      const err: any = new Error(`Cloudinary upload failed with status ${response.status}: ${errorText}`);
+      err.status = response.status;
+      throw err;
     }
-
     const data = await response.json();
     if (!data.secure_url) {
       throw new Error('Cloudinary response did not contain a valid secure_url field');
     }
-
     if (onProgress) onProgress(100);
-    return data.secure_url;
-  } catch (error: any) {
-    console.error('[Cloudinary] Failure in uploadToCloudinary catch block:', error);
-    throw error;
+    return data.secure_url as string;
+  });
+}
+
+export async function uploadToCloudinary(
+  fileDataUriOrFile: string | File,
+  folder?: string,
+  onProgress?: (percent: number) => void
+): Promise<string> {
+  const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || 'dd2kcpetc';
+  const uploadPreset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || 'trackbook_preset';
+
+  const maxAttempts = 3;
+  let lastError: any = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await acquireUploadSlot();
+    let slotReleased = false;
+    const releaseOnce = () => {
+      if (!slotReleased) {
+        slotReleased = true;
+        releaseUploadSlot();
+      }
+    };
+    try {
+      const secureUrl = await performSingleCloudinaryUpload(
+        fileDataUriOrFile,
+        folder,
+        cloudName,
+        uploadPreset,
+        onProgress
+      );
+      releaseOnce();
+      return secureUrl;
+    } catch (err: any) {
+      releaseOnce();
+      lastError = err;
+      const status = err?.status;
+      const isRetryable =
+        Boolean(err?.isNetworkError || err?.isTimeout) ||
+        status === 408 ||
+        status === 429 ||
+        (typeof status === 'number' && status >= 500) ||
+        String(err?.message || '').toLowerCase().includes('network') ||
+        String(err?.message || '').toLowerCase().includes('timeout') ||
+        String(err?.message || '').toLowerCase().includes('failed to fetch');
+
+      if (!isRetryable || attempt >= maxAttempts) {
+        console.error('[Cloudinary] Upload failed after attempts:', attempt, err);
+        throw err;
+      }
+
+      const backoffMs = attempt === 1 ? 1000 : 2500;
+      console.warn(`[Cloudinary] Attempt ${attempt} failed (${err?.message || 'error'}), retrying in ${backoffMs}ms...`);
+      await new Promise((r) => setTimeout(r, backoffMs));
+    } finally {
+      releaseOnce();
+    }
   }
+
+  throw lastError || new Error('Upload failed');
 }
 
 /**
