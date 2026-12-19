@@ -762,6 +762,240 @@ function persistAttachmentCacheToStorage() {
   }
 }
 
+// Persistent custom attachment order registry so reordered images never revert on reload/sync/PDF export
+const ATTACHMENT_ORDER_STORAGE_KEY = 'trackbook_attachment_order_v1';
+const savedAttachmentOrderMap = new Map<string, string[]>();
+const activeOrderSyncEntryIds = new Set<string>();
+
+try {
+  const rawOrder = localStorage.getItem(ATTACHMENT_ORDER_STORAGE_KEY);
+  if (rawOrder) {
+    const parsedOrder = JSON.parse(rawOrder);
+    if (parsedOrder && typeof parsedOrder === 'object') {
+      Object.entries(parsedOrder).forEach(([entryId, urls]) => {
+        if (Array.isArray(urls) && urls.length > 0) {
+          savedAttachmentOrderMap.set(entryId, urls.filter((u): u is string => typeof u === 'string'));
+        }
+      });
+    }
+  }
+} catch (_) {}
+
+function saveLocalAttachmentOrder(entryId: string, orderedUrls: string[]) {
+  if (!entryId) return;
+  const cleanUrls = orderedUrls.filter(Boolean);
+  if (cleanUrls.length === 0) {
+    savedAttachmentOrderMap.delete(entryId);
+  } else {
+    savedAttachmentOrderMap.set(entryId, cleanUrls);
+  }
+  try {
+    const obj: Record<string, string[]> = {};
+    let count = 0;
+    savedAttachmentOrderMap.forEach((val, key) => {
+      if (count < 1000) {
+        obj[key] = val;
+        count++;
+      }
+    });
+    localStorage.setItem(ATTACHMENT_ORDER_STORAGE_KEY, JSON.stringify(obj));
+  } catch (_) {}
+}
+
+function getRowTimestampMs(row: any): number {
+  const raw = row?.created_at;
+  if (!raw) return Number.NaN;
+  const ms = new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : Number.NaN;
+}
+
+function combineAndSortAttachmentRows(entryId: string, manualRows: any[], aiRows: any[]): { images: string[]; isAi: boolean } {
+  const tagged = [
+    ...manualRows.slice(0, 20).map((r, idx) => ({ row: r, source: 'manual' as const, idx })),
+    ...aiRows.slice(0, 20).map((r, idx) => ({ row: r, source: 'ai' as const, idx }))
+  ].filter(item => item.row && item.row.file_url);
+
+  // Check if timestamps meaningfully distinguish order across rows
+  const parsedTimestamps = tagged.map(t => getRowTimestampMs(t.row));
+  const allHaveTimestamps = parsedTimestamps.length > 1 && parsedTimestamps.every(ms => Number.isFinite(ms));
+  const hasDistinctTimestamps = allHaveTimestamps && new Set(parsedTimestamps).size > 1;
+
+  if (hasDistinctTimestamps) {
+    tagged.sort((a, b) => {
+      const ta = getRowTimestampMs(a.row);
+      const tb = getRowTimestampMs(b.row);
+      if (ta !== tb) return ta - tb;
+      const ida = String(a.row.id || '');
+      const idb = String(b.row.id || '');
+      if (ida && idb && ida !== idb) return ida.localeCompare(idb);
+      return a.idx - b.idx;
+    });
+  } else {
+    // Fallback deterministic ordering when timestamps match or are absent
+    const savedOrder = savedAttachmentOrderMap.get(entryId);
+    if (savedOrder && savedOrder.length > 0) {
+      const posMap = new Map<string, number>();
+      savedOrder.forEach((url, i) => {
+        if (!posMap.has(url)) posMap.set(url, i);
+      });
+      tagged.sort((a, b) => {
+        const pa = posMap.has(a.row.file_url) ? posMap.get(a.row.file_url)! : Number.MAX_SAFE_INTEGER;
+        const pb = posMap.has(b.row.file_url) ? posMap.get(b.row.file_url)! : Number.MAX_SAFE_INTEGER;
+        if (pa !== pb) return pa - pb;
+        return a.idx - b.idx;
+      });
+    }
+  }
+
+  return {
+    images: tagged.map(t => t.row.file_url),
+    isAi: aiRows.length > 0
+  };
+}
+
+// Safely sync edited attachment additions, deletions, AND exact custom order to Supabase
+// without ever deleting kept rows before they are safely updated (zero data loss).
+async function syncEntryAttachmentOrderToSupabase(
+  entryId: string,
+  userId: string,
+  finalImages: string[],
+  uploadedFileMeta: Map<string, string>
+): Promise<{ isAi: boolean }> {
+  if (!supabase || !entryId || !userId) return { isAi: false };
+  const keptImages = finalImages.filter(img => img && !img.startsWith('blob:') && !img.startsWith('data:'));
+
+  activeOrderSyncEntryIds.add(entryId);
+  try {
+    const [manualRes, aiRes] = await Promise.all([
+      supabase.from('attachments').select('*').eq('entry_id', entryId),
+      supabase.from('ai_attachments').select('*').eq('entry_id', entryId)
+    ]);
+
+    const existingManualRows: any[] = manualRes.data || [];
+    const existingAiRows: any[] = aiRes.data || [];
+    const keptSet = new Set(keptImages);
+
+    // 1. Delete ONLY rows whose URL was removed by the user (using exact row id, never brittle URL string quoting)
+    const removedManualIds = existingManualRows
+      .filter(r => r.id && !keptSet.has(r.file_url))
+      .map(r => r.id);
+    const removedAiIds = existingAiRows
+      .filter(r => r.id && !keptSet.has(r.file_url))
+      .map(r => r.id);
+
+    const deleteTasks: Promise<any>[] = [];
+    if (removedManualIds.length > 0) {
+      deleteTasks.push(Promise.resolve(supabase.from('attachments').delete().in('id', removedManualIds)));
+    }
+    if (removedAiIds.length > 0) {
+      deleteTasks.push(Promise.resolve(supabase.from('ai_attachments').delete().in('id', removedAiIds)));
+    }
+    if (deleteTasks.length > 0) {
+      await Promise.allSettled(deleteTasks);
+    }
+
+    // 2. Build pools of surviving rows by file_url so duplicates are handled accurately
+    const manualPool = new Map<string, any[]>();
+    existingManualRows
+      .filter(r => keptSet.has(r.file_url))
+      .forEach(r => {
+        const list = manualPool.get(r.file_url) || [];
+        list.push(r);
+        manualPool.set(r.file_url, list);
+      });
+
+    const aiPool = new Map<string, any[]>();
+    existingAiRows
+      .filter(r => keptSet.has(r.file_url))
+      .forEach(r => {
+        const list = aiPool.get(r.file_url) || [];
+        list.push(r);
+        aiPool.set(r.file_url, list);
+      });
+
+    // 3. Assign distinct sequential created_at timestamps matching the exact user-chosen order
+    const baseMs = Date.now() - keptImages.length * 1000;
+    const newManualInserts: any[] = [];
+    const updateTasks: Promise<any>[] = [];
+    let hasSurvivingAi = false;
+
+    for (let i = 0; i < keptImages.length; i++) {
+      const url = keptImages[i];
+      const orderedTimestamp = new Date(baseMs + i * 1000).toISOString();
+
+      const mList = manualPool.get(url);
+      if (mList && mList.length > 0) {
+        const row = mList.shift()!;
+        if (row.id && 'created_at' in row) {
+          updateTasks.push(
+            Promise.resolve(
+              supabase
+                .from('attachments')
+                .update({ created_at: orderedTimestamp })
+                .eq('id', row.id)
+            ).then((res: any) => {
+              if (res?.error) {
+                console.warn('[AttachmentOrder] Could not update attachments.created_at:', res.error.message);
+              }
+            })
+          );
+        }
+        continue;
+      }
+
+      const aList = aiPool.get(url);
+      if (aList && aList.length > 0) {
+        hasSurvivingAi = true;
+        const row = aList.shift()!;
+        if (row.id && 'created_at' in row) {
+          updateTasks.push(
+            Promise.resolve(
+              supabase
+                .from('ai_attachments')
+                .update({ created_at: orderedTimestamp })
+                .eq('id', row.id)
+            ).then((res: any) => {
+              if (res?.error) {
+                console.warn('[AttachmentOrder] Could not update ai_attachments.created_at:', res.error.message);
+              }
+            })
+          );
+        }
+        continue;
+      }
+
+      // Brand-new uploaded URL not yet in Supabase
+      newManualInserts.push({
+        entry_id: entryId,
+        user_id: userId,
+        file_url: url,
+        file_name: uploadedFileMeta.get(url) || 'attachment',
+        file_type: 'image',
+        created_at: orderedTimestamp
+      });
+    }
+
+    if (newManualInserts.length > 0) {
+      const { error: insertErr } = await supabase.from('attachments').insert(newManualInserts);
+      if (insertErr && (insertErr.code === '42703' || insertErr.message?.includes('created_at'))) {
+        const fallbackInserts = newManualInserts.map(({ created_at: _omit, ...rest }) => rest);
+        await supabase.from('attachments').insert(fallbackInserts);
+      }
+    }
+
+    if (updateTasks.length > 0) {
+      await Promise.allSettled(updateTasks);
+    }
+
+    return { isAi: hasSurvivingAi };
+  } catch (err) {
+    console.warn('[AttachmentOrder] Failed to sync order to Supabase, local order preserved:', err);
+    return { isAi: false };
+  } finally {
+    activeOrderSyncEntryIds.delete(entryId);
+  }
+}
+
 /**
  * Instant, eager-loading Image component — zero loading spinner, full original quality in fullscreen preview
  */
@@ -1707,10 +1941,19 @@ async function fetchAttachmentsDeduplicated(entryIds: string[]): Promise<{ attac
   const queryPromise = (async () => {
     try {
       const startTime = performance.now();
-      const [attachmentsRes, aiAttachmentsRes] = await Promise.all([
-        supabase.from('attachments').select('entry_id, file_url').in('entry_id', entryIds),
-        supabase.from('ai_attachments').select('entry_id, file_url').in('entry_id', entryIds)
+      let [attachmentsRes, aiAttachmentsRes]: [any, any] = await Promise.all([
+        supabase.from('attachments').select('id, entry_id, file_url, created_at').in('entry_id', entryIds).order('created_at', { ascending: true }),
+        supabase.from('ai_attachments').select('id, entry_id, file_url, created_at').in('entry_id', entryIds).order('created_at', { ascending: true })
       ]);
+
+      // Safe fallback if any table lacks created_at column
+      if (attachmentsRes.error && attachmentsRes.error.code === '42703') {
+        attachmentsRes = await supabase.from('attachments').select('id, entry_id, file_url').in('entry_id', entryIds);
+      }
+      if (aiAttachmentsRes.error && aiAttachmentsRes.error.code === '42703') {
+        aiAttachmentsRes = await supabase.from('ai_attachments').select('id, entry_id, file_url').in('entry_id', entryIds);
+      }
+
       const duration = performance.now() - startTime;
       console.log(`[Performance] Attachments load timing: fetched from db in ${duration.toFixed(2)}ms for ${entryIds.length} entries`);
       
@@ -1734,36 +1977,46 @@ async function prefetchAllUserAttachments(userId: string) {
   hasPrefetchedUserAttachments = true;
   try {
     const startTime = performance.now();
-    const [manualRes, aiRes] = await Promise.all([
-      supabase.from('attachments').select('entry_id, file_url').eq('user_id', userId),
-      supabase.from('ai_attachments').select('entry_id, file_url').eq('user_id', userId)
+    let [manualRes, aiRes]: [any, any] = await Promise.all([
+      supabase.from('attachments').select('id, entry_id, file_url, created_at').eq('user_id', userId).order('created_at', { ascending: true }),
+      supabase.from('ai_attachments').select('id, entry_id, file_url, created_at').eq('user_id', userId).order('created_at', { ascending: true })
     ]);
+
+    if (manualRes.error && manualRes.error.code === '42703') {
+      manualRes = await supabase.from('attachments').select('id, entry_id, file_url').eq('user_id', userId);
+    }
+    if (aiRes.error && aiRes.error.code === '42703') {
+      aiRes = await supabase.from('ai_attachments').select('id, entry_id, file_url').eq('user_id', userId);
+    }
+
     const duration = performance.now() - startTime;
     console.log(`[Performance] Global user attachments prefetch completed in ${duration.toFixed(2)}ms`);
 
-    const manualMap = new Map<string, string[]>();
+    const manualRowsMap = new Map<string, any[]>();
     (manualRes.data || []).forEach((a: any) => {
-      const list = manualMap.get(a.entry_id) || [];
-      list.push(a.file_url);
-      manualMap.set(a.entry_id, list);
+      const list = manualRowsMap.get(a.entry_id) || [];
+      list.push(a);
+      manualRowsMap.set(a.entry_id, list);
     });
 
-    const aiMap = new Map<string, string[]>();
+    const aiRowsMap = new Map<string, any[]>();
     (aiRes.data || []).forEach((a: any) => {
-      const list = aiMap.get(a.entry_id) || [];
-      list.push(a.file_url);
-      aiMap.set(a.entry_id, list);
+      const list = aiRowsMap.get(a.entry_id) || [];
+      list.push(a);
+      aiRowsMap.set(a.entry_id, list);
     });
 
     let cacheChanged = false;
-    const allEntryIds = new Set([...manualMap.keys(), ...aiMap.keys()]);
+    const allEntryIds = new Set([...manualRowsMap.keys(), ...aiRowsMap.keys()]);
     allEntryIds.forEach(id => {
-      const manualImgs = (manualMap.get(id) || []).slice(0, 20);
-      const aiImgs = (aiMap.get(id) || []).slice(0, 20);
-      const combined = [...manualImgs, ...aiImgs];
-      const isAi = aiImgs.length > 0;
+      if (activeOrderSyncEntryIds.has(id)) return;
+      const { images: combined, isAi } = combineAndSortAttachmentRows(
+        id,
+        manualRowsMap.get(id) || [],
+        aiRowsMap.get(id) || []
+      );
       const cached = attachmentCache.get(id);
-      if (!cached || cached.images.length !== combined.length || cached.images[0] !== combined[0]) {
+      if (!cached || JSON.stringify(cached.images) !== JSON.stringify(combined) || cached.isAi !== isAi) {
         attachmentCache.set(id, { images: combined, isAi });
         cacheChanged = true;
       }
@@ -3662,26 +3915,28 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                 const loadDuration = performance.now() - loadStart;
                 console.log(`[Performance] Attachments loaded in ${loadDuration.toFixed(2)}ms for ${dbQueryEntryIds.length} entries`);
 
-                const manualMap = new Map<string, string[]>();
+                const manualRowsMap = new Map<string, any[]>();
                 attachments.forEach((a: any) => {
-                  const list = manualMap.get(a.entry_id) || [];
-                  list.push(a.file_url);
-                  manualMap.set(a.entry_id, list);
+                  const list = manualRowsMap.get(a.entry_id) || [];
+                  list.push(a);
+                  manualRowsMap.set(a.entry_id, list);
                 });
 
-                const aiMap = new Map<string, string[]>();
+                const aiRowsMap = new Map<string, any[]>();
                 aiAttachments.forEach((a: any) => {
-                  const list = aiMap.get(a.entry_id) || [];
-                  list.push(a.file_url);
-                  aiMap.set(a.entry_id, list);
+                  const list = aiRowsMap.get(a.entry_id) || [];
+                  list.push(a);
+                  aiRowsMap.set(a.entry_id, list);
                 });
 
                 let cacheChanged = false;
                 dbQueryEntryIds.forEach(id => {
-                  const manualImgs = (manualMap.get(id) || []).slice(0, 20);
-                  const aiImgs = (aiMap.get(id) || []).slice(0, 20);
-                  const combinedImgs = [...manualImgs, ...aiImgs];
-                  const isAi = aiImgs.length > 0;
+                  if (activeOrderSyncEntryIds.has(id)) return;
+                  const { images: combinedImgs, isAi } = combineAndSortAttachmentRows(
+                    id,
+                    manualRowsMap.get(id) || [],
+                    aiRowsMap.get(id) || []
+                  );
                   
                   const cached = attachmentCache.get(id);
                   if (!cached || JSON.stringify(cached.images) !== JSON.stringify(combinedImgs) || cached.isAi !== isAi) {
@@ -5583,6 +5838,25 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
 
     // Apply to books state INSTANTLY - zero lag for user
     if (isEdit) {
+      // Immediately update attachmentCache, local order registry, and entriesCache so instant PDF exports reflect the new side/order
+      const existingCache = attachmentCache.get(tempId);
+      attachmentCache.set(tempId, { images: initialImages, isAi: existingCache ? existingCache.isAi : false });
+      saveLocalAttachmentOrder(tempId, initialImages);
+      persistAttachmentCacheToStorage();
+      const currCachedEdit = entriesCache.get(activeBookId);
+      if (currCachedEdit) {
+        entriesCache.set(activeBookId, currCachedEdit.map(t => t.id === tempId ? {
+          ...t,
+          amount: amountNum,
+          type: effectiveFormType,
+          description: description,
+          category: finalCategory || 'General',
+          mode: finalMode,
+          date: dateObj,
+          image_layout: effectiveImageLayout,
+          images: initialImages
+        } : t));
+      }
       setBooks(prevBooks => prevBooks.map(b =>
         b.id === activeBookId
           ? { ...b, transactions: b.transactions.map(t => t.id === tempId ? optimisticTransaction : t) }
@@ -5748,18 +6022,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                 [item.blobUrl]: { status: 'success', progress: 100 }
               }));
 
-              // Save attachment to Supabase
-              if (supabase && session) {
-                await supabase.from('attachments').insert([{
-                  entry_id: editId,
-                  user_id: session.user.id,
-                  file_url: cloudUrl,
-                  file_name: item.name,
-                  file_type: 'image'
-                }]);
-              }
-
-              return { blobUrl: item.blobUrl, cloudUrl, isSuccess: true };
+              return { blobUrl: item.blobUrl, cloudUrl, fileName: item.name, isSuccess: true };
             } catch (err: any) {
               delete preUploadListenersRef.current[item.blobUrl];
               console.warn('[EditAttachment] Notice: Cloud upload timed out or failed, falling back to local preview:', err.message);
@@ -5767,7 +6030,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                 ...prev,
                 [item.blobUrl]: { status: 'failed', error: err.message || 'Upload timed out. Tap retry.' }
               }));
-              return { blobUrl: item.blobUrl, cloudUrl: item.blobUrl, isSuccess: false };
+              return { blobUrl: item.blobUrl, cloudUrl: item.blobUrl, fileName: item.name, isSuccess: false };
             }
           });
 
@@ -5827,26 +6090,22 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
             }
           }
 
-          // Clean up removed attachments from BOTH attachments and ai_attachments tables
-          // Note: Only removes database records from backend; leaves cloud files intact
-          const keptImages = finalImages.filter(img => !img.startsWith('blob:') && !img.startsWith('data:'));
-          let deleteAttachmentsQuery = supabase.from('attachments').delete().eq('entry_id', editId);
-          let deleteAiQuery = supabase.from('ai_attachments').delete().eq('entry_id', editId);
-
-          if (keptImages.length > 0) {
-            const inFilter = `(${keptImages.map(x => `"${x}"`).join(',')})`;
-            deleteAttachmentsQuery = deleteAttachmentsQuery.not('file_url', 'in', inFilter);
-            deleteAiQuery = deleteAiQuery.not('file_url', 'in', inFilter);
-          }
-
-          await Promise.allSettled([
-            deleteAttachmentsQuery,
-            deleteAiQuery
-          ]);
+          // Safely sync additions, removals, AND exact user-chosen left/right order in Supabase
+          const uploadedMeta = new Map<string, string>();
+          uploadedUrls.forEach((u: any) => {
+            if (u.isSuccess && u.cloudUrl && !u.cloudUrl.startsWith('blob:')) {
+              uploadedMeta.set(u.cloudUrl, u.fileName || 'attachment');
+            }
+          });
+          const syncRes = await syncEntryAttachmentOrderToSupabase(editId, session.user.id, finalImages, uploadedMeta);
+          attachmentCache.set(editId, { images: finalImages, isAi: syncRes.isAi });
+        } else {
+          const existingCache = attachmentCache.get(editId);
+          attachmentCache.set(editId, { images: finalImages, isAi: existingCache ? existingCache.isAi : false });
         }
 
         // Update local caches and immediately persist to localStorage
-        attachmentCache.set(editId, { images: finalImages, isAi: false });
+        saveLocalAttachmentOrder(editId, finalImages);
         persistAttachmentCacheToStorage();
         const currCached = entriesCache.get(activeBookId);
         if (currCached) {
@@ -6050,17 +6309,32 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
             console.error('[handleAddTransaction] Supabase insert notice:', entryError);
           }
 
-          // Save successfully uploaded cloud attachments into attachments table
-          const successfulUploads = uploadedUrls.filter(item => item.isSuccess && !item.cloudUrl.startsWith('blob:'));
-          if (successfulUploads.length > 0) {
-            const attachmentInserts = successfulUploads.map(item => ({
+          // Save successfully uploaded cloud attachments into attachments table in exact finalImages order
+          const successfulMap = new Map<string, { cloudUrl: string; fileName: string }>();
+          uploadedUrls.forEach(item => {
+            if (item.isSuccess && !item.cloudUrl.startsWith('blob:')) {
+              successfulMap.set(item.cloudUrl, { cloudUrl: item.cloudUrl, fileName: item.fileName });
+            }
+          });
+          const orderedSuccessful = finalImages
+            .map(url => successfulMap.get(url))
+            .filter(Boolean) as { cloudUrl: string; fileName: string }[];
+
+          if (orderedSuccessful.length > 0) {
+            const baseMs = Date.now() - orderedSuccessful.length * 1000;
+            const attachmentInserts = orderedSuccessful.map((item, idx) => ({
               entry_id: tempId,
               user_id: session.user.id,
               file_url: item.cloudUrl,
               file_name: item.fileName,
-              file_type: 'image'
+              file_type: 'image',
+              created_at: new Date(baseMs + idx * 1000).toISOString()
             }));
-            await supabase.from('attachments').insert(attachmentInserts);
+            const { error: attInsertErr } = await supabase.from('attachments').insert(attachmentInserts);
+            if (attInsertErr && (attInsertErr.code === '42703' || attInsertErr.message?.includes('created_at'))) {
+              const fallbackInserts = attachmentInserts.map(({ created_at: _omit, ...rest }) => rest);
+              await supabase.from('attachments').insert(fallbackInserts);
+            }
           }
         }
 
@@ -6079,6 +6353,8 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
         };
 
         attachmentCache.set(tempId, { images: finalImages, isAi: false });
+        saveLocalAttachmentOrder(tempId, finalImages);
+        persistAttachmentCacheToStorage();
 
         const currCached = entriesCache.get(activeBookId) || [];
         entriesCache.set(activeBookId, currCached.map(t => t.id === tempId ? {
@@ -6242,7 +6518,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     setMode(MODES.includes(t.mode) ? t.mode : 'Custom');
     if (!MODES.includes(t.mode)) setCustomMode(t.mode);
     setTransactionDate(safeToDateTimeLocal(t.date));
-    setSelectedImages(t.images || []);
+    setSelectedImages([...(t.images || [])]);
     setImageLayout(t.imageLayout || 'split');
   };
 
@@ -10326,10 +10602,10 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                         }
                         const txs = rawTxs.map((t: any) => {
                           const cached = attachmentCache.get(t.id);
-                          const images = (cached?.images && cached.images.length > 0) ? cached.images : (t.images || []);
+                          const images = (t.images && t.images.length > 0) ? t.images : (cached?.images || []);
                           return {
                             ...t,
-                            images
+                            images: [...images]
                           };
                         });
                         setPdfQualityModalState({
