@@ -2968,17 +2968,35 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
   const [imageLayoutConfirmed, setImageLayoutConfirmed] = useState(false);
   const [showSharePreferenceModal, setShowSharePreferenceModal] = useState(false);
   const [isGlobalDragging, setIsGlobalDragging] = useState(false);
+  const [isExcelDragging, setIsExcelDragging] = useState(false);
   const [showFlyingAttachmentAnim, setShowFlyingAttachmentAnim] = useState(false);
   const dragCounterRef = useRef(0);
+  const parseExcelFileRef = useRef<((file: File) => void) | null>(null);
 
-  // Global Drag & Drop listener (ChatGPT style)
+  const isSpreadsheetFile = (file: File): boolean => {
+    const name = (file?.name || '').toLowerCase();
+    const type = (file?.type || '').toLowerCase();
+    return (
+      /\.(xlsx|xls|csv)$/i.test(name) ||
+      type === 'text/csv' ||
+      type === 'application/vnd.ms-excel' ||
+      type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+  };
+
+  // Global Drag & Drop listener (ChatGPT style — respects Import by Excel modal!)
   useEffect(() => {
     const handleDragEnter = (e: DragEvent) => {
       e.preventDefault();
       e.stopPropagation();
       dragCounterRef.current += 1;
       if (e.dataTransfer && e.dataTransfer.items && e.dataTransfer.items.length > 0) {
-        setIsGlobalDragging(true);
+        if (showExcelImportModal) {
+          setIsExcelDragging(true);
+          setIsGlobalDragging(false);
+        } else {
+          setIsGlobalDragging(true);
+        }
       }
     };
     const handleDragLeave = (e: DragEvent) => {
@@ -2987,6 +3005,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       dragCounterRef.current -= 1;
       if (dragCounterRef.current <= 0) {
         setIsGlobalDragging(false);
+        setIsExcelDragging(false);
         dragCounterRef.current = 0;
       }
     };
@@ -2999,14 +3018,41 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       e.stopPropagation();
       dragCounterRef.current = 0;
       setIsGlobalDragging(false);
-      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-        handleBillFiles(e.dataTransfer.files);
-        setShowFlyingAttachmentAnim(true);
-        setTimeout(() => setShowFlyingAttachmentAnim(false), 1200);
-        if (!showForm) {
-          setShowForm('in');
-          setTransactionDate(safeToDateTimeLocal(new Date()));
+      setIsExcelDragging(false);
+
+      const files = e.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      const filesArray = Array.from(files);
+      const spreadsheetFile = filesArray.find(isSpreadsheetFile);
+
+      // If Import by Excel modal is open, ALWAYS route drop to Excel importer (never open Add Cash In!)
+      if (showExcelImportModal) {
+        if (spreadsheetFile) {
+          parseExcelFileRef.current?.(spreadsheetFile);
+        } else {
+          setExcelError('Please drop a valid Excel or CSV file (.xlsx, .xls, or .csv).');
         }
+        return;
+      }
+
+      // If user drops ONLY spreadsheet file(s) inside an active cashbook, open Import by Excel automatically
+      const hasBillMedia = filesArray.some(
+        f => (f.type && (f.type.startsWith('image/') || f.type === 'application/pdf')) || /\.(jpe?g|png|gif|webp|bmp|heic|heif|avif|pdf)$/i.test(f.name || '')
+      );
+      if (spreadsheetFile && !hasBillMedia && activeBookId && !showForm) {
+        setShowExcelImportModal(true);
+        setExcelError(null);
+        setExcelSuccessCount(null);
+        parseExcelFileRef.current?.(spreadsheetFile);
+        return;
+      }
+
+      handleBillFiles(files);
+      setShowFlyingAttachmentAnim(true);
+      setTimeout(() => setShowFlyingAttachmentAnim(false), 1200);
+      if (!showForm) {
+        setShowForm('in');
+        setTransactionDate(safeToDateTimeLocal(new Date()));
       }
     };
 
@@ -3020,7 +3066,7 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       window.removeEventListener('dragover', handleDragOver);
       window.removeEventListener('drop', handleDrop);
     };
-  }, [showForm]);
+  }, [showForm, showExcelImportModal, activeBookId]);
 
   const [transactionTypeFilter, setTransactionTypeFilter] = useState<'all' | 'in' | 'out'>('all');
   const [transactionDurationFilter, setTransactionDurationFilter] = useState('All');
@@ -7250,10 +7296,14 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
     e.target.value = '';
   };
 
-  // Excel File Parsing & Import Handler
-  const handleExcelFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  // Reusable Excel / CSV File Parsing Handler (works for both file picker & drag-and-drop)
+  const parseExcelFile = async (file: File) => {
     if (!file) return;
+
+    if (!isSpreadsheetFile(file)) {
+      setExcelError('Unsupported file format. Please upload a .xlsx, .xls, or .csv spreadsheet file.');
+      return;
+    }
 
     setIsParsingExcel(true);
     setExcelError(null);
@@ -7273,41 +7323,116 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       }
 
       const worksheet = workbook.Sheets[firstSheetName];
-      const rawRows: any[] = XLSX.utils.sheet_to_json(worksheet, { defval: '' });
+      const matrix: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
 
-      if (rawRows.length === 0) {
+      if (!matrix || matrix.length === 0) {
         throw new Error('No transaction rows found in the sheet. Please make sure data is present.');
       }
 
-      const firstRow = rawRows[0];
-      const headers = Object.keys(firstRow);
-      setExcelDetectedColumns(headers);
+      const normalizeHeader = (h: any): string =>
+        String(h ?? '')
+          .replace(/\(.*?\)/g, '') // strip currency/unit hints like (₹), (INR)
+          .replace(/[_\-]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
 
-      const findKey = (patterns: RegExp[]) => {
-        return headers.find(h => patterns.some(p => p.test(h.trim())));
-      };
+      const datePatterns = [/^date\s*&?\s*\/?\s*time$/, /^date$/, /^datetime$/, /^timestamp$/, /^txn\s*date$/, /^transaction\s*date$/];
+      const detailsPatterns = [/^details?$/, /^description$/, /^particulars?$/, /^narration$/, /^notes?$/, /^remarks?$/];
+      const categoryPatterns = [/^category$/, /^cat$/];
+      const modePatterns = [/^mode$/, /^payment\s*mode$/, /^pay\s*mode$/, /^method$/];
+      const cashInPatterns = [/^cash\s*in$/, /^cashin$/, /^in$/, /^credit$/, /^income$/, /^receipts?$/];
+      const cashOutPatterns = [/^cash\s*out$/, /^cashout$/, /^out$/, /^debit$/, /^expense$/, /^payments?$/];
+      const amountPatterns = [/^amount$/, /^amt$/, /^transaction\s*amount$/, /^value$/];
+      const typePatterns = [/^type$/, /^entry\s*type$/, /^dr\s*\/?\s*cr$/];
 
-      const dateTimeKey = findKey([/^date\s*&?\s*time$/i, /^date$/i, /^datetime$/i, /^timestamp$/i, /^transaction\s*date$/i]);
-      const detailsKey = findKey([/^details$/i, /^description$/i, /^particulars?$/i, /^narration$/i, /^note$/i, /^remark$/i]);
-      const categoryKey = findKey([/^category$/i, /^cat$/i]);
-      const modeKey = findKey([/^mode$/i, /^payment\s*mode$/i, /^method$/i]);
-      const cashInKey = findKey([/^cash\s*in$/i, /^cashin$/i, /^in$/i, /^credit$/i, /^income$/i]);
-      const cashOutKey = findKey([/^cash\s*out$/i, /^cashout$/i, /^out$/i, /^debit$/i, /^expense$/i]);
-      const amountKey = findKey([/^amount$/i, /^amt$/i, /^transaction\s*amount$/i]);
-      const typeKey = findKey([/^type$/i, /^entry\s*type$/i]);
+      const matchesAny = (norm: string, patterns: RegExp[]) => patterns.some(p => p.test(norm));
+
+      // Auto-detect header row within the first 10 rows (handles sheets with title banner or blank top rows)
+      let headerRowIdx = -1;
+      for (let r = 0; r < Math.min(10, matrix.length); r++) {
+        const rowVals = (matrix[r] || []).map(normalizeHeader);
+        const hasDate = rowVals.some(v => matchesAny(v, datePatterns));
+        const hasDetails = rowVals.some(v => matchesAny(v, detailsPatterns));
+        const hasMoney = rowVals.some(
+          v => matchesAny(v, cashInPatterns) || matchesAny(v, cashOutPatterns) || matchesAny(v, amountPatterns)
+        );
+        if (hasDate && (hasDetails || hasMoney)) {
+          headerRowIdx = r;
+          break;
+        }
+      }
+
+      if (headerRowIdx === -1) {
+        headerRowIdx = 0;
+      }
+
+      const rawHeaderCells = (matrix[headerRowIdx] || []).map(c => String(c ?? '').trim());
+      const nonEmptyHeaders = rawHeaderCells.filter(Boolean);
+      setExcelDetectedColumns(nonEmptyHeaders);
+
+      const findColIdx = (patterns: RegExp[]): number =>
+        rawHeaderCells.findIndex(h => matchesAny(normalizeHeader(h), patterns));
+
+      const dateTimeCol = findColIdx(datePatterns);
+      const detailsCol = findColIdx(detailsPatterns);
+      const categoryCol = findColIdx(categoryPatterns);
+      const modeCol = findColIdx(modePatterns);
+      const cashInCol = findColIdx(cashInPatterns);
+      const cashOutCol = findColIdx(cashOutPatterns);
+      const amountCol = findColIdx(amountPatterns);
+      const typeCol = findColIdx(typePatterns);
 
       const missingMandatory: string[] = [];
-      if (!dateTimeKey) missingMandatory.push('Date & Time');
-      if (!detailsKey) missingMandatory.push('Details');
-      if (!categoryKey) missingMandatory.push('Category');
+      if (dateTimeCol === -1) missingMandatory.push('Date & Time');
+      if (detailsCol === -1) missingMandatory.push('Details');
+      if (categoryCol === -1) missingMandatory.push('Category');
 
       if (missingMandatory.length > 0) {
         throw new Error(`Missing mandatory columns: ${missingMandatory.join(', ')}. Excel sheet must include "Date & Time", "Details", and "Category".`);
       }
 
+      if (cashInCol === -1 && cashOutCol === -1 && amountCol === -1) {
+        throw new Error('Missing amount column. Include either "Cash In" / "Cash Out" columns or an "Amount" column.');
+      }
+
+      const MONTH_MAP: Record<string, number> = {
+        jan: 1, january: 1,
+        feb: 2, february: 2,
+        mar: 3, march: 3,
+        apr: 4, april: 4,
+        may: 5,
+        jun: 6, june: 6,
+        jul: 7, july: 7,
+        aug: 8, august: 8,
+        sep: 9, sept: 9, september: 9,
+        oct: 10, october: 10,
+        nov: 11, november: 11,
+        dec: 12, december: 12
+      };
+
+      const applyAmPm = (hours: number, ampm?: string): number => {
+        if (!ampm) return hours;
+        const upper = ampm.toUpperCase();
+        if (upper === 'PM' && hours < 12) return hours + 12;
+        if (upper === 'AM' && hours === 12) return 0;
+        return hours;
+      };
+
       const parseDateHelper = (val: any): Date | null => {
-        if (!val) return null;
-        if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
+        if (val === null || val === undefined || val === '') return null;
+        if (val instanceof Date) {
+          if (isNaN(val.getTime())) return null;
+          // Preserve exact wall-clock date/time as canonical IST across mobile & desktop timezones
+          return createISTDate(
+            val.getFullYear(),
+            val.getMonth() + 1,
+            val.getDate(),
+            val.getHours(),
+            val.getMinutes(),
+            val.getSeconds()
+          );
+        }
         if (typeof val === 'number') {
           // Excel serial date stores wall-clock time without timezone; interpret as IST
           const d = new Date(Math.round((val - 25569) * 86400 * 1000) - IST_OFFSET_MS);
@@ -7329,119 +7454,136 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
             const day = parseInt(dmy[1], 10);
             const month1Based = parseInt(dmy[2], 10);
             const year = parseInt(dmy[3], 10);
-            let hours = dmy[4] ? parseInt(dmy[4], 10) : 0;
+            const hours = applyAmPm(dmy[4] ? parseInt(dmy[4], 10) : 0, dmy[7]);
             const mins = dmy[5] ? parseInt(dmy[5], 10) : 0;
             const secs = dmy[6] ? parseInt(dmy[6], 10) : 0;
-            const ampm = dmy[7]?.toUpperCase();
-            if (ampm === 'PM' && hours < 12) hours += 12;
-            if (ampm === 'AM' && hours === 12) hours = 0;
-            const res = createISTDate(year, month1Based, day, hours, mins, secs);
-            if (!isNaN(res.getTime())) return res;
+            if (month1Based >= 1 && month1Based <= 12 && day >= 1 && day <= 31) {
+              const res = createISTDate(year, month1Based, day, hours, mins, secs);
+              if (!isNaN(res.getTime())) return res;
+            }
           }
 
-          // 3. YYYY-MM-DD (with optional time) without timezone -> interpret as IST
+          // 3. YYYY-MM-DD (with optional time & AM/PM) without timezone -> interpret as IST
           const ymd = trimmed.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})(?:[\s,T]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(AM|PM)?)?$/i);
           if (ymd) {
             const year = parseInt(ymd[1], 10);
             const month1Based = parseInt(ymd[2], 10);
             const day = parseInt(ymd[3], 10);
-            let hours = ymd[4] ? parseInt(ymd[4], 10) : 0;
+            const hours = applyAmPm(ymd[4] ? parseInt(ymd[4], 10) : 0, ymd[7]);
             const mins = ymd[5] ? parseInt(ymd[5], 10) : 0;
             const secs = ymd[6] ? parseInt(ymd[6], 10) : 0;
-            const ampm = ymd[7]?.toUpperCase();
-            if (ampm === 'PM' && hours < 12) hours += 12;
-            if (ampm === 'AM' && hours === 12) hours = 0;
-            const res = createISTDate(year, month1Based, day, hours, mins, secs);
-            if (!isNaN(res.getTime())) return res;
+            if (month1Based >= 1 && month1Based <= 12 && day >= 1 && day <= 31) {
+              const res = createISTDate(year, month1Based, day, hours, mins, secs);
+              if (!isNaN(res.getTime())) return res;
+            }
           }
 
-          // 4. Fallback for text month strings like "26 Nov 2026"
+          // 4. Text month DD Mon YYYY (e.g. "26 Nov 2026" or "26 Nov 2026, 07:15 PM") -> explicit IST
+          const dMonY = trimmed.match(/^(\d{1,2})[\s\-,]+([A-Za-z]+)[\s\-,]+(\d{4})(?:[\s,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(AM|PM)?)?$/i);
+          if (dMonY) {
+            const day = parseInt(dMonY[1], 10);
+            const month1Based = MONTH_MAP[dMonY[2].toLowerCase()];
+            const year = parseInt(dMonY[3], 10);
+            if (month1Based && day >= 1 && day <= 31) {
+              const hours = applyAmPm(dMonY[4] ? parseInt(dMonY[4], 10) : 0, dMonY[7]);
+              const mins = dMonY[5] ? parseInt(dMonY[5], 10) : 0;
+              const secs = dMonY[6] ? parseInt(dMonY[6], 10) : 0;
+              const res = createISTDate(year, month1Based, day, hours, mins, secs);
+              if (!isNaN(res.getTime())) return res;
+            }
+          }
+
+          // 5. Text month Mon DD, YYYY (e.g. "Nov 26, 2026") -> explicit IST
+          const monDY = trimmed.match(/^([A-Za-z]+)[\s\-]+(\d{1,2})[\s\-,]+(\d{4})(?:[\s,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(AM|PM)?)?$/i);
+          if (monDY) {
+            const month1Based = MONTH_MAP[monDY[1].toLowerCase()];
+            const day = parseInt(monDY[2], 10);
+            const year = parseInt(monDY[3], 10);
+            if (month1Based && day >= 1 && day <= 31) {
+              const hours = applyAmPm(monDY[4] ? parseInt(monDY[4], 10) : 0, monDY[7]);
+              const mins = monDY[5] ? parseInt(monDY[5], 10) : 0;
+              const secs = monDY[6] ? parseInt(monDY[6], 10) : 0;
+              const res = createISTDate(year, month1Based, day, hours, mins, secs);
+              if (!isNaN(res.getTime())) return res;
+            }
+          }
+
+          // 6. Fallback
           const d = new Date(trimmed);
-          if (!isNaN(d.getTime())) return d;
+          if (!isNaN(d.getTime())) {
+            return createISTDate(d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
+          }
         }
         return null;
       };
 
-      const isSummaryValue = (val: any): boolean => {
-        if (!val) return false;
-        const s = String(val).trim().toLowerCase();
-        if (!s) return false;
-        const summaryKeywords = [
-          'total',
-          'balance',
-          'total balance',
-          'net balance',
-          'closing balance',
-          'opening balance',
-          'sub total',
-          'subtotal',
-          'grand total',
-          'totals',
-          'summary',
-          'total cash in',
-          'total cash out',
-          'total in',
-          'total out',
-          'balance b/f',
-          'balance c/f'
-        ];
-        return summaryKeywords.some(keyword => 
-          s === keyword || 
-          s.startsWith(keyword + ' ') || 
-          s.endsWith(' ' + keyword) || 
-          s.startsWith(keyword + ':') ||
-          s.startsWith(keyword + ' -') ||
-          s.includes('total balance') ||
-          s.includes('net balance') ||
-          s.includes('closing balance') ||
-          s.includes('opening balance') ||
-          s.includes('grand total')
-        );
+      const EXACT_SUMMARY_LABELS = new Set([
+        'total',
+        'totals',
+        'balance',
+        'total balance',
+        'net balance',
+        'closing balance',
+        'opening balance',
+        'sub total',
+        'subtotal',
+        'grand total',
+        'summary',
+        'total cash in',
+        'total cash out',
+        'total in',
+        'total out',
+        'balance b/f',
+        'balance c/f'
+      ]);
+
+      const isExactSummaryLabel = (val: any): boolean => {
+        if (val === null || val === undefined) return false;
+        const s = String(val).trim().toLowerCase().replace(/[:\-]+$/, '').trim();
+        return EXACT_SUMMARY_LABELS.has(s);
       };
 
-      // Check if entire row is a summary or total balance row
-      const isSummaryRow = (rowObj: Record<string, any>): boolean => {
-        const values = Object.values(rowObj).map(v => String(v ?? '').trim().toLowerCase()).filter(Boolean);
-        return values.some(v => isSummaryValue(v));
+      const parseNumericAmount = (val: any): number => {
+        if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+        const cleaned = String(val ?? '').replace(/[^0-9.\-]/g, '');
+        const parsedNum = parseFloat(cleaned);
+        return Number.isFinite(parsedNum) ? parsedNum : 0;
       };
 
       const parsed: any[] = [];
-      rawRows.forEach((row) => {
-        // Skip entire row if ANY cell indicates a total / summary / balance calculation
-        if (isSummaryRow(row)) {
-          return;
+      for (let r = headerRowIdx + 1; r < matrix.length; r++) {
+        const row = matrix[r];
+        if (!row || row.every(cell => String(cell ?? '').trim() === '')) continue;
+
+        const rawDate = row[dateTimeCol];
+        const rawDetails = String(row[detailsCol] ?? '').trim();
+        const categoryVal = String(row[categoryCol] ?? '').trim();
+        const modeVal = modeCol !== -1 && row[modeCol] !== '' ? String(row[modeCol] ?? '').trim() : 'Cash';
+
+        // Skip footer / summary rows (e.g. TrackBook TOTAL & BALANCE rows where date/details are blank and Mode is "TOTAL"/"BALANCE")
+        if (
+          isExactSummaryLabel(rawDate) ||
+          isExactSummaryLabel(rawDetails) ||
+          (!rawDate && (isExactSummaryLabel(categoryVal) || isExactSummaryLabel(modeVal)))
+        ) {
+          continue;
         }
 
-        const rawDate = row[dateTimeKey!];
-        if (isSummaryValue(rawDate)) {
-          return;
-        }
         const dateObj = parseDateHelper(rawDate);
-        // Mandatory requirement 1: Valid Date & Time is mandatory
         if (!rawDate || !dateObj) {
-          return; // Skip rows where Date & Time is missing or invalid
+          continue;
         }
 
-        const details = String(row[detailsKey!] || '').trim();
-        // Mandatory requirement 2: Details is mandatory & must not be empty or placeholder
-        if (!details || details.length < 2 || details === '-' || details === '--' || details.toLowerCase() === 'n/a' || isSummaryValue(details)) {
-          return; // Skip rows where Details is missing or invalid
-        }
-
-        const categoryVal = String(row[categoryKey!] || '').trim();
-        const modeVal = modeKey && row[modeKey] ? String(row[modeKey]).trim() : 'Cash';
-
-        // Check if Category or Mode column specifies "TOTAL" or "BALANCE"
-        if (isSummaryValue(categoryVal) || isSummaryValue(modeVal)) {
-          return; // Skip total/balance summary row
+        if (!rawDetails || rawDetails === '-' || rawDetails === '--' || rawDetails.toLowerCase() === 'n/a') {
+          continue;
         }
 
         let type: 'in' | 'out' = 'out';
         let amt = 0;
 
-        if (cashInKey && cashOutKey) {
-          const inVal = parseFloat(String(row[cashInKey]).replace(/[^0-9.-]/g, '')) || 0;
-          const outVal = parseFloat(String(row[cashOutKey]).replace(/[^0-9.-]/g, '')) || 0;
+        if (cashInCol !== -1 && cashOutCol !== -1) {
+          const inVal = Math.abs(parseNumericAmount(row[cashInCol]));
+          const outVal = Math.abs(parseNumericAmount(row[cashOutCol]));
           if (inVal > 0 && outVal === 0) {
             type = 'in';
             amt = inVal;
@@ -7452,11 +7594,23 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
             type = inVal >= outVal ? 'in' : 'out';
             amt = Math.max(inVal, outVal);
           }
-        } else if (amountKey) {
-          const rawAmt = parseFloat(String(row[amountKey]).replace(/[^0-9.-]/g, '')) || 0;
-          if (typeKey && row[typeKey]) {
-            const tStr = String(row[typeKey]).toLowerCase();
-            type = (tStr.includes('in') || tStr.includes('cr')) ? 'in' : 'out';
+        } else if (cashInCol !== -1) {
+          const inVal = Math.abs(parseNumericAmount(row[cashInCol]));
+          if (inVal > 0) {
+            type = 'in';
+            amt = inVal;
+          }
+        } else if (cashOutCol !== -1) {
+          const outVal = Math.abs(parseNumericAmount(row[cashOutCol]));
+          if (outVal > 0) {
+            type = 'out';
+            amt = outVal;
+          }
+        } else if (amountCol !== -1) {
+          const rawAmt = parseNumericAmount(row[amountCol]);
+          if (typeCol !== -1 && row[typeCol]) {
+            const tStr = String(row[typeCol]).toLowerCase();
+            type = (tStr.includes('in') || tStr.includes('cr') || tStr.includes('income')) ? 'in' : 'out';
             amt = Math.abs(rawAmt);
           } else {
             type = rawAmt < 0 ? 'out' : 'in';
@@ -7464,29 +7618,26 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           }
         }
 
-        // Mandatory requirement 3: Amount must be greater than 0
         if (amt <= 0 || isNaN(amt)) {
-          return; // Skip rows with 0 or missing amount
+          continue;
         }
 
         parsed.push({
           id: safeUUID(),
           date: dateObj,
-          details: details,
+          details: rawDetails,
           category: categoryVal || 'General',
           mode: modeVal || 'Cash',
           type,
           amount: amt
         });
-      });
-
-      if (parsed.length === 0) {
-        throw new Error('No valid records could be extracted from the Excel file.');
       }
 
-      // CHRONOLOGICAL SORTING:
-      // Earlier date/time first:
-      // ex: 12/02/2026 8:58 AM is 1st, 12/02/2026 9:00 AM is 2nd!
+      if (parsed.length === 0) {
+        throw new Error('No valid records could be extracted from the Excel file. Check that rows have a valid Date, Details, and positive Amount.');
+      }
+
+      // Chronological sorting (earliest date/time first)
       parsed.sort((a, b) => a.date.getTime() - b.date.getTime());
 
       setExcelPreviewRows(parsed);
@@ -7495,8 +7646,16 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
       setExcelError(err.message || 'Failed to parse Excel file.');
     } finally {
       setIsParsingExcel(false);
-      e.target.value = '';
     }
+  };
+
+  parseExcelFileRef.current = parseExcelFile;
+
+  const handleExcelFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await parseExcelFile(file);
   };
 
   const handleConfirmExcelImport = async () => {
@@ -7590,6 +7749,8 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
           date: safeToISOString(tx.date)
         }));
 
+        let failedBatches = 0;
+        let lastBatchErrMsg = '';
         for (let i = 0; i < dbPayloads.length; i += 50) {
           const batch = dbPayloads.slice(i, i + 50);
           const { error: insErr1 } = await supabase
@@ -7610,10 +7771,15 @@ export default function Dashboard({ session, theme, setTheme }: { session: any, 
                 .insert(minBatch);
 
               if (insErr3) {
+                failedBatches++;
+                lastBatchErrMsg = insErr3.message || 'Database insert error';
                 console.error('[handleConfirmExcelImport] Batch insert failed:', insErr3);
               }
             }
           }
+        }
+        if (failedBatches > 0) {
+          setExcelError(`Imported locally, but cloud sync failed for ${failedBatches} batch(es): ${lastBatchErrMsg}`);
         }
       }
 
@@ -14681,11 +14847,46 @@ Open TrackBook → Import Shared Entries`)}`}
                   {/* Dropzone */}
                   <div
                     onClick={() => excelFileInputRef.current?.click()}
+                    onDragEnter={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsExcelDragging(true);
+                      setIsGlobalDragging(false);
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsExcelDragging(true);
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                        setIsExcelDragging(false);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      dragCounterRef.current = 0;
+                      setIsExcelDragging(false);
+                      setIsGlobalDragging(false);
+                      const files = e.dataTransfer?.files;
+                      if (!files || files.length === 0) return;
+                      const spreadsheetFile = Array.from(files).find(isSpreadsheetFile);
+                      if (spreadsheetFile) {
+                        parseExcelFile(spreadsheetFile);
+                      } else {
+                        setExcelError('Please drop a valid Excel or CSV file (.xlsx, .xls, or .csv).');
+                      }
+                    }}
                     className={cn(
                       "border-2 border-dashed rounded-3xl p-8 sm:p-10 flex flex-col items-center justify-center gap-3 transition-all cursor-pointer group text-center",
-                      theme === 'dark'
-                        ? "border-zinc-800 hover:border-emerald-500/60 hover:bg-zinc-900/30"
-                        : "border-slate-200 hover:border-emerald-500/60 hover:bg-emerald-50/20"
+                      isExcelDragging
+                        ? "border-emerald-500 bg-emerald-500/10 scale-[1.01] shadow-lg shadow-emerald-500/10"
+                        : theme === 'dark'
+                          ? "border-zinc-800 hover:border-emerald-500/60 hover:bg-zinc-900/30"
+                          : "border-slate-200 hover:border-emerald-500/60 hover:bg-emerald-50/20"
                     )}
                   >
                     <input
@@ -14697,8 +14898,9 @@ Open TrackBook → Import Shared Entries`)}`}
                     />
 
                     <div className={cn(
-                      "p-3 rounded-2xl transition-all duration-300 group-hover:scale-110",
-                      theme === 'dark' ? "bg-zinc-900 text-emerald-400 group-hover:bg-emerald-950/40" : "bg-emerald-50 text-emerald-600 group-hover:bg-emerald-100"
+                      "p-3 rounded-2xl transition-all duration-300",
+                      isExcelDragging ? "scale-110 bg-emerald-500 text-white" : "group-hover:scale-110",
+                      !isExcelDragging && (theme === 'dark' ? "bg-zinc-900 text-emerald-400 group-hover:bg-emerald-950/40" : "bg-emerald-50 text-emerald-600 group-hover:bg-emerald-100")
                     )}>
                       {isParsingExcel ? (
                         <Loader2 size={28} className="animate-spin" />
@@ -14709,7 +14911,11 @@ Open TrackBook → Import Shared Entries`)}`}
 
                     <div className="space-y-1">
                       <p className="font-bold text-sm text-slate-800 dark:text-slate-200">
-                        {isParsingExcel ? "Scanning & detecting columns..." : "Click to select or drag & drop Excel / CSV file"}
+                        {isParsingExcel
+                          ? "Scanning & detecting columns..."
+                          : isExcelDragging
+                            ? "Release to import Excel / CSV file"
+                            : "Click to select or drag & drop Excel / CSV file"}
                       </p>
                       <p className="text-xs text-slate-400">
                         Supported formats: .xlsx, .xls, .csv
@@ -15429,7 +15635,7 @@ Open TrackBook → Import Shared Entries`)}`}
 
       {/* Global Drag & Drop Transparent Overlay */}
       <AnimatePresence>
-        {isGlobalDragging && (
+        {isGlobalDragging && !showExcelImportModal && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
